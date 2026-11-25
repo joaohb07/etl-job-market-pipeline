@@ -2,6 +2,7 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
     JAVA_HOME=/usr/lib/jvm/default-java
 
 RUN apt-get update && \
@@ -13,9 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY src ./src
-COPY tests ./tests
-COPY pipeline.py ./pipeline.py
+COPY . ./etl
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh && \
     mkdir -p /app/data /app/metrics

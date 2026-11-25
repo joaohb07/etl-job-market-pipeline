@@ -5,8 +5,8 @@ import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from src.transform.quality import validate_and_clean_silver
-from src.transform.transformer import (
+from etl.src.transform.quality import validate_and_clean_silver
+from etl.src.transform.transformer import (
     REMOTIVE_JSONL_SCHEMA,
     _parse_salary_columns,
     run_transformation,

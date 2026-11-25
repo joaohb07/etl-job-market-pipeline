@@ -8,7 +8,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from src.observability.metrics import PipelineMetrics
+from etl.src.observability.metrics import PipelineMetrics
 
 logging.basicConfig(
     level=logging.INFO,

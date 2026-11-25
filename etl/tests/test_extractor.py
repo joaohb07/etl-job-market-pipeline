@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from src.extract.extractor import extract_fx_rates, run_extraction
-from src.observability.metrics import PipelineMetrics
+from etl.src.extract.extractor import extract_fx_rates, run_extraction
+from etl.src.observability.metrics import PipelineMetrics
 
 
 def _mock_response(payload: dict, status_code: int = 200) -> MagicMock:
@@ -68,7 +68,7 @@ def test_run_extraction_writes_jsonl_and_updates_metrics(tmp_path: Path):
     session.get.side_effect = side_effect
     metrics = PipelineMetrics()
 
-    with patch("src.extract.extractor._build_session", return_value=session):
+    with patch("etl.src.extract.extractor._build_session", return_value=session):
         out_dir = run_extraction(
             bronze_base_dir=str(tmp_path / "bronze"),
             run_date="2026-11-23",
@@ -89,6 +89,6 @@ def test_run_extraction_raises_on_upstream_api_failure(tmp_path: Path):
     session = MagicMock(spec=requests.Session)
     session.get.return_value = _mock_response({}, status_code=503)
 
-    with patch("src.extract.extractor._build_session", return_value=session):
+    with patch("etl.src.extract.extractor._build_session", return_value=session):
         with pytest.raises(requests.HTTPError):
             run_extraction(bronze_base_dir=str(tmp_path / "bronze"), run_date="2026-11-23")

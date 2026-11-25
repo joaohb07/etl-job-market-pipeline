@@ -1,6 +1,6 @@
 services:
   job-market-etl:
-    build: .
+    build: ./etl
     container_name: job-market-etl
     restart: unless-stopped
     environment:

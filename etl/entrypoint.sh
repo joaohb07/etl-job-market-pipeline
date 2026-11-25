@@ -10,11 +10,11 @@ if [ "$RUN_MODE" = "scheduled" ]; then
   echo "[entrypoint] Starting ETL scheduler (interval=${INTERVAL}s)"
   while true; do
     echo "[entrypoint] Triggering scheduled pipeline run at $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-    python -m pipeline || echo "[entrypoint] Pipeline run failed; waiting for next cycle."
+    python -m etl.pipeline || echo "[entrypoint] Pipeline run failed; waiting for next cycle."
     sleep "$INTERVAL" &
     wait $!
   done
 else
   echo "[entrypoint] Running single ETL execution..."
-  exec python -m pipeline
+  exec python -m etl.pipeline
 fi

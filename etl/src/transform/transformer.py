@@ -8,8 +8,8 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import ArrayType, BooleanType, DoubleType, StringType, StructField, StructType
 
-from src.transform.quality import report_to_dict, validate_and_clean_silver
-from src.transform.spark_session import get_spark_session
+from etl.src.transform.quality import report_to_dict, validate_and_clean_silver
+from etl.src.transform.spark_session import get_spark_session
 
 logger = logging.getLogger(__name__)
 

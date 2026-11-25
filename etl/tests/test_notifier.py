@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock, patch
 
-from src.observability.notifier import build_webhook_payload, send_pipeline_alert
+from etl.src.observability.notifier import build_webhook_payload, send_pipeline_alert
 
 
 def test_build_webhook_payload_formats_discord_and_slack():
