@@ -1,0 +1,13 @@
+services:
+  job-market-etl:
+    build: .
+    container_name: job-market-etl
+    restart: unless-stopped
+    environment:
+      - RUN_MODE=${RUN_MODE:-scheduled}
+      - SCHEDULE_INTERVAL_SECONDS=${SCHEDULE_INTERVAL_SECONDS:-21600}
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+      - NOTIFY_ON_SUCCESS=${NOTIFY_ON_SUCCESS:-true}
+    volumes:
+      - ./data:/app/data
+      - ./metrics:/app/metrics
