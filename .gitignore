@@ -9,3 +9,4 @@ metrics/
 spark-warehouse/
 derby.log
 metastore_db/
+node_modules

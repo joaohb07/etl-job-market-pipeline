@@ -1,47 +1,111 @@
+import crypto from 'node:crypto';
 import express from 'express';
-import amqp from 'amqplib';
+import { fileURLToPath } from 'node:url';
+import {
+  DLQ_QUEUE,
+  EXCHANGE_NAME,
+  connectBrokerWithRetry,
+} from './broker.js';
+import { serviceStats, startConsumer } from './consumer.js';
 
-const app = express();
-const PORT = process.env.PORT || 4000;
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://guest:guest@rabbitmq:5672';
+export function createApp(getChannel) {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
 
-app.use(express.json());
+  app.get('/health', (_req, res) => {
+    const channel = getChannel();
+    const brokerConnected = Boolean(channel);
+    res.status(brokerConnected ? 200 : 503).json({
+      service: 'notification-service',
+      status: brokerConnected ? 'healthy' : 'degraded',
+      brokerConnected,
+      stats: {
+        published: serviceStats.published,
+        processed: serviceStats.processed,
+        retried: serviceStats.retried,
+        deadLettered: serviceStats.deadLettered,
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
 
-let brokerConnected = false;
-
-async function connectBrokerWithRetry(retries = 10, delayMs = 3000) {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      const conn = await amqp.connect(RABBITMQ_URL);
-      brokerConnected = true;
-      console.log(`[notification-service] Connected to RabbitMQ at ${RABBITMQ_URL}`);
-      conn.on('close', () => {
-        brokerConnected = false;
-        console.warn('[notification-service] RabbitMQ connection closed.');
-      });
-      return conn;
-    } catch (err) {
-      console.warn(`[notification-service] RabbitMQ not ready (attempt ${attempt}/${retries}): ${err.message}`);
-      await new Promise((r) => setTimeout(r, delayMs));
+  // Producer endpoint: recebe eventos do ETL e publica na exchange RabbitMQ
+  app.post('/events', (req, res) => {
+    const channel = getChannel();
+    if (!channel) {
+      return res.status(503).json({ error: 'Message broker unavailable' });
     }
-  }
-  throw new Error('Could not connect to RabbitMQ after retries');
+
+    const { type, payload, source = 'job-market-etl' } = req.body || {};
+    if (!type || typeof type !== 'string') {
+      return res.status(400).json({ error: 'Field "type" (string) is required' });
+    }
+
+    const event = {
+      eventId: crypto.randomUUID(),
+      type,
+      source,
+      timestamp: new Date().toISOString(),
+      payload: payload || {},
+    };
+
+    channel.publish(EXCHANGE_NAME, type, Buffer.from(JSON.stringify(event)), {
+      persistent: true,
+      contentType: 'application/json',
+      messageId: event.eventId,
+      headers: { 'x-retry-count': 0 },
+    });
+
+    serviceStats.published += 1;
+    return res.status(202).json({
+      accepted: true,
+      eventId: event.eventId,
+      routingKey: type,
+    });
+  });
+
+  // Observabilidade: histórico recente de entregas e inspeção da DLQ
+  app.get('/events/history', (_req, res) => {
+    res.json({
+      stats: serviceStats,
+    });
+  });
+
+  app.get('/dlq', async (_req, res) => {
+    const channel = getChannel();
+    if (!channel) {
+      return res.status(503).json({ error: 'Message broker unavailable' });
+    }
+    const queueInfo = await channel.checkQueue(DLQ_QUEUE);
+    res.json({
+      queue: DLQ_QUEUE,
+      messageCount: queueInfo.messageCount,
+      consumerCount: queueInfo.consumerCount,
+    });
+  });
+
+  return app;
 }
 
-app.get('/health', (_req, res) => {
-  res.status(brokerConnected ? 200 : 503).json({
-    service: 'notification-service',
-    status: brokerConnected ? 'healthy' : 'degraded',
-    brokerConnected,
-    timestamp: new Date().toISOString(),
-  });
-});
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const PORT = process.env.PORT || 4000;
+  let activeChannel = null;
 
-app.listen(PORT, async () => {
-  console.log(`[notification-service] HTTP API listening on port ${PORT}`);
-  try {
-    await connectBrokerWithRetry();
-  } catch (err) {
-    console.error('[notification-service] Fatal broker error:', err.message);
-  }
-});
+  const app = createApp(() => activeChannel);
+
+  app.listen(PORT, async () => {
+    console.log(`[notification-service] HTTP API listening on port ${PORT}`);
+    try {
+      const { conn, channel } = await connectBrokerWithRetry();
+      activeChannel = channel;
+      await startConsumer(channel);
+
+      conn.on('close', () => {
+        activeChannel = null;
+        console.warn('[notification-service] RabbitMQ connection closed.');
+      });
+    } catch (err) {
+      console.error('[notification-service] Fatal broker error:', err.message);
+    }
+  });
+}
