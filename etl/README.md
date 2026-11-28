@@ -19,7 +19,7 @@
 The ETL engine decouples raw HTTP ingestion from distributed PySpark transformation and observability, ensuring idempotent partitions, automatic stale snapshot cleanup, and fault-tolerant execution inside a self-contained Docker runtime.
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Sources ["External Public APIs"]
         Remotive["🌐 Remotive API<br/>(Remote Tech Jobs)"]
         Arbeitnow["🌐 Arbeitnow API<br/>(EU / Global Jobs)"]
