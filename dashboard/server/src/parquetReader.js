@@ -1,9 +1,21 @@
+/**
+ * @fileoverview Embedded DuckDB analytical engine for querying Silver and Gold
+ * Hive-partitioned Parquet datasets directly from the shared Data Lake volume.
+ */
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBInstance } from '@duckdb/node-api';
 
+/** Singleton promise caching the in-memory DuckDB instance across HTTP requests. */
 let instancePromise = null;
 
+/**
+ * Lazily initializes a shared in-memory DuckDB database instance and opens a fresh
+ * per-query connection so concurrent HTTP requests remain isolated.
+ *
+ * @returns {Promise<import('@duckdb/node-api').DuckDBConnection>}
+ */
 async function getConnection() {
   if (!instancePromise) {
     instancePromise = DuckDBInstance.create(':memory:');
@@ -12,6 +24,13 @@ async function getConnection() {
   return instance.connect();
 }
 
+/**
+ * Recursively checks whether a directory contains at least one ``.parquet`` file.
+ * Prevents DuckDB ``read_parquet`` glob errors before the first ETL run completes.
+ *
+ * @param {string} dirPath - Root directory path to inspect.
+ * @returns {boolean} True if at least one Parquet file exists under ``dirPath``.
+ */
 function hasParquetFiles(dirPath) {
   if (!fs.existsSync(dirPath)) return false;
   const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -23,16 +42,23 @@ function hasParquetFiles(dirPath) {
   return false;
 }
 
+/**
+ * Recursively converts DuckDB-specific Node API wrapper objects (such as ``BigInt``,
+ * ``DuckDBListValue``, and ``DuckDBDateValue``) into plain JSON-serializable primitives.
+ *
+ * @param {unknown} val - Raw column value returned by ``reader.getRowObjects()``.
+ * @returns {unknown} Plain JavaScript primitive, array, or ISO date string.
+ */
 function normalizeDuckValue(val) {
   if (val === null || val === undefined) return val;
   if (typeof val === 'bigint') return Number(val);
   if (Array.isArray(val)) return val.map(normalizeDuckValue);
   if (typeof val === 'object') {
-    // DuckDBListValue / DuckDBArrayValue exposes .items
+    // DuckDBListValue / DuckDBArrayValue exposes nested elements via `.items`
     if (Array.isArray(val.items)) {
       return val.items.map(normalizeDuckValue);
     }
-    // DuckDBDateValue exposes .days (days since 1970-01-01)
+    // DuckDBDateValue exposes `.days` as integer days since the Unix epoch (1970-01-01)
     if (typeof val.days === 'number') {
       return new Date(val.days * 86400000).toISOString().slice(0, 10);
     }
@@ -40,6 +66,14 @@ function normalizeDuckValue(val) {
   return val;
 }
 
+/**
+ * Executes a parameterized SQL query against DuckDB and normalizes all returned rows.
+ * Uses prepared statements with positional parameters (``$1``, ``$2``, ...) to prevent SQL injection.
+ *
+ * @param {string} sql - Parameterized DuckDB SQL query string.
+ * @param {Array<string | number>} [params=[]] - Positional bind parameters.
+ * @returns {Promise<Array<Record<string, unknown>>>} Normalized row objects.
+ */
 async function runQuery(sql, params = []) {
   const conn = await getConnection();
   try {
@@ -61,10 +95,18 @@ async function runQuery(sql, params = []) {
       return clean;
     });
   } finally {
+    // Always release the connection handle after reading to avoid native resource leaks
     conn.closeSync();
   }
 }
 
+/**
+ * Queries the Gold analytical Parquet tables (``top_skills`` and ``source_summary``)
+ * for the latest ``run_timestamp`` partition and computes headline dashboard KPIs.
+ *
+ * @param {string} [dataDir] - Base Data Lake directory containing ``silver/`` and ``gold/``.
+ * @returns {Promise<object>} Overview payload with KPIs, source breakdown, and top 15 skills.
+ */
 export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/app/data') {
   const goldSkillsDir = path.join(dataDir, 'gold', 'top_skills');
   const goldSummaryDir = path.join(dataDir, 'gold', 'source_summary');
@@ -79,9 +121,11 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
     };
   }
 
+  // Normalize Windows backslashes so DuckDB glob patterns remain portable across OSes
   const skillsGlob = path.join(goldSkillsDir, '**', '*.parquet').replace(/\\/g, '/');
   const summaryGlob = path.join(goldSummaryDir, '**', '*.parquet').replace(/\\/g, '/');
 
+  // Resolve the most recent Hive partition (`run_timestamp=...`)
   const latestRows = await runQuery(
     `SELECT CAST(MAX(run_timestamp) AS VARCHAR) AS latest_run_timestamp FROM read_parquet('${summaryGlob}', hive_partitioning = true)`
   );
@@ -144,6 +188,20 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
   };
 }
 
+/**
+ * Queries and paginates curated job records from the Silver Parquet layer for the latest snapshot.
+ * Pushes down text search, source, remote flag, and array skill filters directly into DuckDB SQL.
+ *
+ * @param {object} [filters={}] - Query filter and pagination parameters.
+ * @param {string} [filters.search=''] - Case-insensitive substring matched against title, company, or location.
+ * @param {string} [filters.source=''] - Exact source identifier filter (e.g., ``remotive`` or ``arbeitnow``).
+ * @param {boolean} [filters.remoteOnly=false] - When true, restricts results to remote positions.
+ * @param {string} [filters.skill=''] - Normalized lowercase skill matched via DuckDB ``list_contains``.
+ * @param {number} [filters.limit=20] - Page size (clamped between 1 and 100).
+ * @param {number} [filters.offset=0] - Zero-based row offset for pagination.
+ * @param {string} [dataDir] - Base Data Lake directory containing ``silver/jobs``.
+ * @returns {Promise<{ total: number, jobs: Array<Record<string, unknown>> }>}
+ */
 export async function querySilverJobs(
   { search = '', source = '', remoteOnly = false, skill = '', limit = 20, offset = 0 } = {},
   dataDir = process.env.DATA_DIR || '/app/data'
@@ -162,6 +220,7 @@ export async function querySilverJobs(
     return { total: 0, jobs: [] };
   }
 
+  // Dynamically compose parameterized WHERE predicates
   const conditions = ['run_timestamp = $1'];
   const params = [latestRunTimestamp];
 
@@ -192,6 +251,7 @@ export async function querySilverJobs(
   );
   const total = countRows[0]?.total || 0;
 
+  // Clamp pagination bounds to prevent unbounded memory reads
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
   const safeOffset = Math.max(0, Number(offset) || 0);
 

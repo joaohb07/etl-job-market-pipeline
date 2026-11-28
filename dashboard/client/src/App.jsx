@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Main Job Market Data Lake & Analytics UI.
+ * Displays Gold-layer KPIs, top skill demand bars, ingestion source breakdowns,
+ * ETL/RabbitMQ observability health, and an interactive Silver-layer job explorer.
+ */
+
 import { useEffect, useState, useCallback } from 'react';
 import {
   Activity,
@@ -15,8 +21,10 @@ import {
 } from 'lucide-react';
 
 /**
- * @param {*} val
- * @returns
+ * Formats a numeric EUR compensation figure using Eurozone locale conventions without decimals.
+ *
+ * @param {number | null | undefined} val - Numeric EUR salary amount.
+ * @returns {string} Formatted currency string (e.g., ``€85,000``) or ``N/A`` when nullish.
  */
 function formatEur(val) {
   if (val === null || val === undefined) return 'N/A';
@@ -27,6 +35,10 @@ function formatEur(val) {
   }).format(val);
 }
 
+/**
+ * Root dashboard view coordinating telemetry polling, Gold aggregate visualization,
+ * and paginated DuckDB queries against the Silver job table.
+ */
 export default function App() {
   const [overview, setOverview] = useState(null);
   const [observability, setObservability] = useState(null);
@@ -34,7 +46,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [jobsLoading, setJobsLoading] = useState(false);
 
-  // Filtros do explorador Silver
+  // Silver job explorer filter and pagination state
   const [search, setSearch] = useState('');
   const [source, setSource] = useState('');
   const [selectedSkill, setSelectedSkill] = useState('');
@@ -42,8 +54,14 @@ export default function App() {
   const [offset, setOffset] = useState(0);
   const limit = 12;
 
+  /**
+   * Fetches Gold-layer KPI aggregations and unified ETL + RabbitMQ telemetry in parallel.
+   * Wrapped in ``useCallback`` with an empty dependency array to keep a stable function reference
+   * across re-renders and avoid re-triggering the mount ``useEffect``.
+   */
   const fetchOverviewAndObs = useCallback(async () => {
     try {
+      // Relative paths (`api/...` without leading slash) ensure compatibility behind reverse-proxy subpaths
       const [ovRes, obsRes] = await Promise.all([
         fetch('api/analytics/overview'),
         fetch('api/observability'),
@@ -57,6 +75,11 @@ export default function App() {
     }
   }, []);
 
+  /**
+   * Queries paginated Silver-layer jobs whenever search text, source, skill tag,
+   * remote toggle, or pagination offset changes.
+   * Memoized via ``useCallback`` so ``useEffect`` executes only when query dependencies mutate.
+   */
   const fetchJobs = useCallback(async () => {
     setJobsLoading(true);
     try {
@@ -80,26 +103,34 @@ export default function App() {
     }
   }, [search, source, selectedSkill, remoteOnly, offset]);
 
+  // Initial load of Gold KPIs and system observability on component mount
   useEffect(() => {
     fetchOverviewAndObs();
   }, [fetchOverviewAndObs]);
 
+  // Re-query Silver Parquet partitions whenever any explorer filter or page offset updates
   useEffect(() => {
     fetchJobs();
   }, [fetchJobs]);
 
+  /**
+   * Toggles an active skill filter pill and resets pagination back to the first page.
+   *
+   * @param {string} skill - Lowercase normalized skill identifier.
+   */
   const handleSkillToggle = (skill) => {
     setOffset(0);
     setSelectedSkill((prev) => (prev === skill ? '' : skill));
   };
 
+  // Gold topSkills are sorted descending by jobCount, so index 0 establishes the 100% bar baseline
   const maxSkillCount = overview?.topSkills?.[0]?.jobCount || 1;
   const etl = observability?.etl;
   const bus = observability?.eventBus;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Header */}
+      {/* Sticky Top Navigation & Snapshot Metadata */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -133,7 +164,7 @@ export default function App() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* KPI Cards */}
+        {/* Headline KPI Summary Cards */}
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
             <div className="flex items-center justify-between text-slate-400 text-xs uppercase tracking-wider">
@@ -184,7 +215,7 @@ export default function App() {
 
         {/* Gold Skills Chart + Observability & Source Breakdown */}
         <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Top 15 Skills (Gold Layer) */}
+          {/* Interactive Top 15 Skills Bar Chart (Gold Layer) */}
           <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5">
             <div className="flex items-center justify-between mb-4">
               <div>
@@ -244,7 +275,7 @@ export default function App() {
 
           {/* Right Column: Source Distribution + Pipeline & Broker Telemetry */}
           <div className="space-y-6">
-            {/* Source Summary */}
+            {/* Gold Ingestion Source Summary */}
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
               <h2 className="text-base font-semibold text-white mb-3">
                 Ingestion Sources (Gold)
@@ -277,7 +308,7 @@ export default function App() {
                 <h2 className="text-base font-semibold text-white">Pipeline & Event Bus</h2>
               </div>
 
-              {/* ETL Last Run */}
+              {/* Latest PySpark ETL Run Telemetry */}
               <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">PySpark ETL Status</span>
@@ -307,7 +338,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* RabbitMQ Notification Service */}
+              {/* RabbitMQ Notification Worker Status */}
               <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">RabbitMQ Event Worker</span>
@@ -332,7 +363,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* Silver Jobs Explorer Table */}
+        {/* Silver Layer Job Explorer Table */}
         <section className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
           <div className="p-5 border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
@@ -344,7 +375,7 @@ export default function App() {
               </p>
             </div>
 
-            {/* Filter Bar */}
+            {/* Search, Source, and Remote Filter Controls */}
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />

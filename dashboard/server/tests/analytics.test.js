@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Integration tests for the DuckDB Parquet Analytics API and
+ * observability endpoints using Node's native test runner.
+ */
+
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -12,6 +17,7 @@ describe('DuckDB Parquet Analytics API', () => {
   let baseUrl;
 
   before(async () => {
+    // Bind against repository-level data/ and metrics/ fixtures with an unreachable notifier stub
     const app = createApp({
       dataDir: path.join(repoRoot, 'data'),
       metricsPath: path.join(repoRoot, 'metrics', 'last_run.json'),

@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Express analytics API and static SPA server for the Job Market Dashboard.
+ * Bridges DuckDB Parquet queries, ETL JSON telemetry, RabbitMQ worker health, and the React UI.
+ */
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +11,16 @@ import { getOverviewAnalytics, querySilverJobs } from './parquetReader.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * Creates and configures the Express application serving analytics endpoints and static frontend assets.
+ *
+ * @param {object} [options={}] - Dependency and path configuration overrides (injectable for testing).
+ * @param {string} [options.dataDir] - Shared Data Lake volume path.
+ * @param {string} [options.metricsPath] - Path to the ETL ``last_run.json`` telemetry artifact.
+ * @param {string} [options.notifierUrl] - Internal base URL of the Notification Service.
+ * @param {string} [options.staticDir] - Built Vite frontend directory (``client/dist``).
+ * @returns {import('express').Express} Configured Express application.
+ */
 export function createApp({
   dataDir = process.env.DATA_DIR || '/app/data',
   metricsPath = process.env.METRICS_PATH || '/app/metrics/last_run.json',
@@ -15,6 +30,7 @@ export function createApp({
   const app = express();
   app.use(express.json());
 
+  // Container healthcheck endpoint
   app.get('/api/health', (_req, res) => {
     res.json({
       service: 'job-market-dashboard',
@@ -23,7 +39,7 @@ export function createApp({
     });
   });
 
-  // 1. Gold Analytics (KPIs, distribuição por fonte, top 15 skills)
+  // 1. Gold Analytics: headline KPIs, source breakdown, and top 15 skills
   app.get('/api/analytics/overview', async (_req, res) => {
     try {
       const overview = await getOverviewAnalytics(dataDir);
@@ -34,7 +50,7 @@ export function createApp({
     }
   });
 
-  // 2. Silver Jobs Explorer (pesquisa, filtro por fonte/skill/remoto, paginação)
+  // 2. Silver Jobs Explorer: full-text search, source/skill/remote filtering, and pagination
   app.get('/api/jobs', async (req, res) => {
     try {
       const result = await querySilverJobs(
@@ -55,7 +71,7 @@ export function createApp({
     }
   });
 
-  // 3. Observabilidade unificada: métricas do último run do ETL + status do RabbitMQ/Notifier
+  // 3. Unified Observability: aggregates ETL last_run.json metrics with live RabbitMQ worker status
   app.get('/api/observability', async (_req, res) => {
     let etlMetrics = null;
     try {
@@ -66,6 +82,7 @@ export function createApp({
       etlMetrics = null;
     }
 
+    // Bound upstream HTTP polling with a 2s AbortController so a degraded notifier never stalls the UI
     let eventBus = { available: false };
     try {
       const controller = new AbortController();
@@ -95,6 +112,7 @@ export function createApp({
     });
   });
 
+  // Serve compiled Vite SPA assets and fall back to index.html for client-side routing
   if (fs.existsSync(staticDir)) {
     app.use(express.static(staticDir));
     app.get('*', (_req, res) => {
@@ -105,6 +123,7 @@ export function createApp({
   return app;
 }
 
+// Start HTTP server only when executed directly as the main module
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const PORT = process.env.PORT || 3000;
   const app = createApp();
