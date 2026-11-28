@@ -23,6 +23,23 @@ function hasParquetFiles(dirPath) {
   return false;
 }
 
+function normalizeDuckValue(val) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'bigint') return Number(val);
+  if (Array.isArray(val)) return val.map(normalizeDuckValue);
+  if (typeof val === 'object') {
+    // DuckDBListValue / DuckDBArrayValue exposes .items
+    if (Array.isArray(val.items)) {
+      return val.items.map(normalizeDuckValue);
+    }
+    // DuckDBDateValue exposes .days (days since 1970-01-01)
+    if (typeof val.days === 'number') {
+      return new Date(val.days * 86400000).toISOString().slice(0, 10);
+    }
+  }
+  return val;
+}
+
 async function runQuery(sql, params = []) {
   const conn = await getConnection();
   try {
@@ -39,7 +56,7 @@ async function runQuery(sql, params = []) {
     return rows.map((row) => {
       const clean = {};
       for (const [k, v] of Object.entries(row)) {
-        clean[k] = typeof v === 'bigint' ? Number(v) : v;
+        clean[k] = normalizeDuckValue(v);
       }
       return clean;
     });
@@ -66,7 +83,7 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
   const summaryGlob = path.join(goldSummaryDir, '**', '*.parquet').replace(/\\/g, '/');
 
   const latestRows = await runQuery(
-    `SELECT MAX(run_date) AS latest_run_date FROM read_parquet('${summaryGlob}', hive_partitioning = true)`
+    `SELECT CAST(MAX(run_date) AS VARCHAR) AS latest_run_date FROM read_parquet('${summaryGlob}', hive_partitioning = true)`
   );
   const latestRunDate = latestRows[0]?.latest_run_date || null;
 
@@ -138,7 +155,7 @@ export async function querySilverJobs(
 
   const silverGlob = path.join(silverDir, '**', '*.parquet').replace(/\\/g, '/');
   const latestRows = await runQuery(
-    `SELECT MAX(run_date) AS latest_run_date FROM read_parquet('${silverGlob}', hive_partitioning = true)`
+    `SELECT CAST(MAX(run_date) AS VARCHAR) AS latest_run_date FROM read_parquet('${silverGlob}', hive_partitioning = true)`
   );
   const latestRunDate = latestRows[0]?.latest_run_date;
   if (!latestRunDate) {

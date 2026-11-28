@@ -55,6 +55,26 @@ services:
     networks:
       - job-market-net
 
+  dashboard:
+    build: ./dashboard
+    container_name: job-market-dashboard
+    restart: unless-stopped
+    depends_on:
+      notification-service:
+        condition: service_started
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - DATA_DIR=/app/data
+      - METRICS_PATH=/app/metrics/last_run.json
+      - NOTIFIER_URL=http://notification-service:4000
+    volumes:
+      - ./data:/app/data:ro
+      - ./metrics:/app/metrics:ro
+    networks:
+      - job-market-net
+
 volumes:
   rabbitmq_data:
 
