@@ -1,6 +1,13 @@
+"""Bronze-layer ingestion client for external job boards and FX rate APIs.
+
+Fetches raw JSON payloads from Remotive, Arbeitnow, and Frankfurter using
+resilient HTTP sessions with exponential backoff, writes newline-delimited JSON
+(JSONL) files into timestamped Bronze partitions, and prunes stale snapshots to
+maintain bounded disk usage.
+"""
+
 import json
 import logging
-import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +25,14 @@ FRANKFURTER_URL = "https://api.frankfurter.app/latest?from=EUR&to=USD,GBP,CAD,AU
 
 
 def _build_session() -> requests.Session:
+    """Creates an HTTP session configured with automatic retry and backoff.
+
+    Retries transient HTTP errors (429 and 5xx) up to three times to protect
+    scheduled runs against temporary upstream rate limits or outages.
+
+    Returns:
+        A configured ``requests.Session`` instance.
+    """
     session = requests.Session()
     retry = Retry(
         total=3,
@@ -33,6 +48,17 @@ def _build_session() -> requests.Session:
 
 
 def fetch_remotive_jobs(session: requests.Session) -> List[Dict[str, Any]]:
+    """Fetches remote software and tech job listings from the Remotive public API.
+
+    Args:
+        session: Reusable HTTP session with retry policies attached.
+
+    Returns:
+        A list of raw job dictionaries from the ``jobs`` response field.
+
+    Raises:
+        requests.HTTPError: If the upstream API returns a non-2xx status code.
+    """
     logger.info("Fetching jobs from Remotive API...")
     resp = session.get(REMOTIVE_URL, timeout=20)
     resp.raise_for_status()
@@ -40,6 +66,21 @@ def fetch_remotive_jobs(session: requests.Session) -> List[Dict[str, Any]]:
 
 
 def fetch_arbeitnow_jobs(session: requests.Session, max_pages: int = 3) -> List[Dict[str, Any]]:
+    """Fetches paginated European and remote job postings from Arbeitnow.
+
+    Follows cursor-based ``links.next`` pagination up to ``max_pages`` to bound
+    ingestion latency and payload size per scheduled run.
+
+    Args:
+        session: Reusable HTTP session with retry policies attached.
+        max_pages: Maximum number of API pages to traverse. Defaults to 3.
+
+    Returns:
+        Aggregated list of raw job dictionaries across fetched pages.
+
+    Raises:
+        requests.HTTPError: If any paginated request fails.
+    """
     logger.info("Fetching jobs from Arbeitnow API...")
     all_jobs: List[Dict[str, Any]] = []
     next_url: Optional[str] = ARBEITNOW_URL
@@ -55,6 +96,22 @@ def fetch_arbeitnow_jobs(session: requests.Session, max_pages: int = 3) -> List[
 
 
 def fetch_fx_rates(session: requests.Session) -> List[Dict[str, Any]]:
+    """Fetches daily foreign exchange reference rates and computes EUR multipliers.
+
+    Frankfurter returns conversion rates *from* EUR (``1 EUR = X CUR``). This
+    function inverts each rate (``1 / X``) so downstream Silver transformations
+    can normalize foreign salaries directly into EUR via multiplication.
+
+    Args:
+        session: Reusable HTTP session with retry policies attached.
+
+    Returns:
+        A list of currency conversion records containing ``currency``,
+        ``to_eur_rate``, and reference ``date``.
+
+    Raises:
+        requests.HTTPError: If the Frankfurter API request fails.
+    """
     logger.info("Fetching FX reference rates from Frankfurter API...")
     resp = session.get(FRANKFURTER_URL, timeout=15)
     resp.raise_for_status()
@@ -74,6 +131,15 @@ def fetch_fx_rates(session: requests.Session) -> List[Dict[str, Any]]:
 
 
 def _write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
+    """Serializes a list of dictionaries into a UTF-8 JSON Lines (JSONL) file.
+
+    JSONL is used instead of monolithic JSON arrays so PySpark can read records
+    in parallel without loading the entire document into driver memory.
+
+    Args:
+        path: Target file path to write.
+        rows: List of JSON-serializable records.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
         for row in rows:
@@ -81,7 +147,12 @@ def _write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
 
 
 def cleanup_previous_snapshots(base_dir: Path, keep_name: str) -> None:
-    """Removes older partition/snapshot directories so only the latest snapshot remains on disk."""
+    """Prunes older snapshot directories to enforce single-snapshot retention.
+
+    Args:
+        base_dir: Root directory containing timestamped Bronze snapshots.
+        keep_name: Directory name of the active snapshot to preserve.
+    """
     if not base_dir.exists():
         return
     for child in base_dir.iterdir():
@@ -94,6 +165,16 @@ def run_extraction(
     run_timestamp: Optional[str] = None,
     metrics: Optional[Dict[str, Any]] = None,
 ) -> Path:
+    """Executes all Bronze extractors and persists raw datasets for a pipeline run.
+
+    Args:
+        bronze_base_dir: Base path for the Bronze storage layer.
+        run_timestamp: Optional UTC timestamp identifier for partitioning.
+        metrics: Optional telemetry dictionary updated in-place with source counts.
+
+    Returns:
+        Path to the newly populated Bronze snapshot directory.
+    """
     ts = run_timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
     bronze_root = Path(bronze_base_dir)
     out_dir = bronze_root / ts
@@ -107,7 +188,7 @@ def run_extraction(
     _write_jsonl(out_dir / "arbeitnow.jsonl", arbeitnow_rows)
     _write_jsonl(out_dir / "fx_rates.jsonl", fx_rows)
 
-    # Purga snapshots Bronze anteriores para manter consumo de disco constante
+    # Remove older Bronze snapshots only after new JSONL files are safely written
     cleanup_previous_snapshots(bronze_root, keep_name=ts)
 
     logger.info(

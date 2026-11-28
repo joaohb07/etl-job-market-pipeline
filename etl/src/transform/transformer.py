@@ -1,3 +1,11 @@
+"""PySpark transformation engine for Silver cleansing and Gold aggregations.
+
+Reads raw Bronze JSONL files, normalizes heterogeneous job board schemas into a
+canonical Silver model, converts multi-currency salary bands into EUR, enforces
+data quality constraints, and materializes Hive-partitioned Parquet tables for
+downstream DuckDB analytical queries.
+"""
+
 import hashlib
 import logging
 import re
@@ -13,6 +21,17 @@ logger = logging.getLogger(__name__)
 
 
 def get_spark_session(app_name: str = "JobMarketETL") -> SparkSession:
+    """Initializes a local PySpark session tuned for containerized execution.
+
+    Configures dynamic partition overwrite mode and bounds driver memory to 1 GB
+    so Spark runs reliably inside resource-constrained Docker containers.
+
+    Args:
+        app_name: Identifier displayed in Spark execution logs.
+
+    Returns:
+        An active ``SparkSession`` instance.
+    """
     return (
         SparkSession.builder.appName(app_name)
         .master("local[*]")
@@ -24,11 +43,34 @@ def get_spark_session(app_name: str = "JobMarketETL") -> SparkSession:
 
 
 def generate_job_id(source: str, external_id: str, title: str, company: str) -> str:
+    """Computes a deterministic 16-character SHA-256 surrogate key for a job.
+
+    Combining source identifier, upstream ID/slug, and normalized title/company
+    ensures idempotent deduplication across repeated ingestions.
+
+    Args:
+        source: Upstream job board name (e.g., ``remotive``, ``arbeitnow``).
+        external_id: Native identifier or slug from the source API.
+        title: Job role title.
+        company: Hiring organization name.
+
+    Returns:
+        A 16-character hexadecimal hash string.
+    """
     raw = f"{source}|{external_id}|{title.strip().lower()}|{company.strip().lower()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def normalize_skills_list(tags: Optional[List[str]], category: Optional[str] = None) -> List[str]:
+    """Cleans, deduplicates, and lowercases skill tags for a job posting.
+
+    Args:
+        tags: Optional list of raw skill or keyword strings from the source API.
+        category: Optional high-level job category appended as an additional tag.
+
+    Returns:
+        An ordered list of unique, lowercase skill tokens (max 40 chars each).
+    """
     seen = set()
     cleaned: List[str] = []
     items = list(tags or [])
@@ -46,6 +88,19 @@ def normalize_skills_list(tags: Optional[List[str]], category: Optional[str] = N
 
 
 def parse_salary_string(salary_raw: Optional[str]) -> Tuple[Optional[str], Optional[float], Optional[float]]:
+    """Extracts currency code and numeric min/max bounds from free-text salaries.
+
+    Handles formats such as ``"$120k - $150k"``, ``"€80,000"``, or ``"£65k"``.
+    Numbers below 1,000 without a ``k`` suffix are ignored to avoid misinterpreting
+    hourly rates or non-salary numbers as annual figures.
+
+    Args:
+        salary_raw: Raw salary text string from the job listing.
+
+    Returns:
+        A tuple of ``(currency_code, min_salary, max_salary)``, or ``(None, None, None)``
+        when no valid compensation figures can be parsed.
+    """
     if not salary_raw or not isinstance(salary_raw, str):
         return None, None, None
 
@@ -82,6 +137,15 @@ def parse_salary_string(salary_raw: Optional[str]) -> Tuple[Optional[str], Optio
 
 
 def transform_remotive(df: DataFrame, run_timestamp: str) -> DataFrame:
+    """Projects raw Remotive records onto the canonical Silver schema.
+
+    Args:
+        df: Raw Spark DataFrame loaded from ``remotive.jsonl``.
+        run_timestamp: Active pipeline partition timestamp.
+
+    Returns:
+        Normalized Silver-compatible DataFrame for Remotive listings.
+    """
     job_id_udf = F.udf(
         lambda ext_id, title, comp: generate_job_id("remotive", str(ext_id or ""), title or "", comp or ""),
         StringType(),
@@ -110,6 +174,15 @@ def transform_remotive(df: DataFrame, run_timestamp: str) -> DataFrame:
 
 
 def transform_arbeitnow(df: DataFrame, run_timestamp: str) -> DataFrame:
+    """Projects raw Arbeitnow records onto the canonical Silver schema.
+
+    Args:
+        df: Raw Spark DataFrame loaded from ``arbeitnow.jsonl``.
+        run_timestamp: Active pipeline partition timestamp.
+
+    Returns:
+        Normalized Silver-compatible DataFrame for Arbeitnow listings.
+    """
     job_id_udf = F.udf(
         lambda slug, title, comp: generate_job_id("arbeitnow", str(slug or ""), title or "", comp or ""),
         StringType(),
@@ -135,6 +208,15 @@ def transform_arbeitnow(df: DataFrame, run_timestamp: str) -> DataFrame:
 
 
 def apply_fx_normalization(jobs_df: DataFrame, fx_df: DataFrame) -> DataFrame:
+    """Converts extracted salary bounds into EUR via a left join with FX rates.
+
+    Args:
+        jobs_df: Unified Silver DataFrame containing raw currency and salary columns.
+        fx_df: Reference DataFrame mapping currency codes to ``to_eur_rate``.
+
+    Returns:
+        DataFrame enriched with rounded ``salary_min_eur`` and ``salary_max_eur`` columns.
+    """
     joined = jobs_df.join(
         fx_df.select(F.col("currency").alias("fx_curr"), F.col("to_eur_rate")),
         jobs_df["salary_currency"] == F.col("fx_curr"),
@@ -149,6 +231,19 @@ def apply_fx_normalization(jobs_df: DataFrame, fx_df: DataFrame) -> DataFrame:
 
 
 def validate_and_clean_silver(df: DataFrame) -> Tuple[DataFrame, Dict[str, Any]]:
+    """Enforces Silver data quality rules and builds an audit report.
+
+    Applies three sequential quality gates:
+    1. Deduplicates postings by deterministic ``job_id``.
+    2. Drops records missing mandatory ``job_id``, ``title``, or ``company`` values.
+    3. Nullifies inverted salary bands where ``salary_min_eur > salary_max_eur``.
+
+    Args:
+        df: Enriched Silver DataFrame prior to quality filtering.
+
+    Returns:
+        A tuple containing the cleaned DataFrame and a quality metrics dictionary.
+    """
     total_input = df.count()
 
     deduped = df.dropDuplicates(["job_id"])
@@ -199,7 +294,12 @@ def validate_and_clean_silver(df: DataFrame) -> Tuple[DataFrame, Dict[str, Any]]
 
 
 def cleanup_previous_parquet_partitions(table_dir: Path, keep_partition: str) -> None:
-    """Removes older Parquet partitions and leftover .spark-staging directories."""
+    """Removes stale Hive partitions and leftover ``.spark-staging`` directories.
+
+    Args:
+        table_dir: Root directory of a Parquet table (Silver or Gold).
+        keep_partition: Partition folder name to retain (e.g., ``run_timestamp=...``).
+    """
     if not table_dir.exists():
         return
     for child in table_dir.iterdir():
@@ -215,6 +315,22 @@ def run_transformation(
     metrics: Optional[Dict[str, Any]] = None,
     spark: Optional[SparkSession] = None,
 ) -> Dict[str, Any]:
+    """Executes the PySpark Silver and Gold transformation pipeline.
+
+    Args:
+        bronze_dir: Directory containing raw Bronze JSONL files for the run.
+        silver_dir: Output root directory for the Silver ``jobs`` Parquet dataset.
+        gold_dir: Output root directory for Gold analytical Parquet tables.
+        run_timestamp: Optional UTC partition identifier; inferred from ``bronze_dir`` if omitted.
+        metrics: Optional telemetry dictionary populated with Silver quality stats and output paths.
+        spark: Optional pre-existing ``SparkSession`` (used by unit tests to reuse a single JVM).
+
+    Returns:
+        The Silver data quality audit dictionary.
+
+    Raises:
+        ValueError: If zero valid rows remain after Silver quality validation.
+    """
     bronze_path = Path(bronze_dir)
     ts = run_timestamp or bronze_path.name
 
@@ -235,11 +351,12 @@ def run_transformation(
         if not quality_report["passed"]:
             raise ValueError("Data quality check failed: 0 valid rows after Silver validation.")
 
+        # Materialize Silver Parquet partitioned by snapshot timestamp and source
         silver_out = Path(silver_dir)
         silver_df.write.mode("overwrite").partitionBy("run_timestamp", "source").parquet(str(silver_out))
         cleanup_previous_parquet_partitions(silver_out, keep_partition=f"run_timestamp={ts}")
 
-        # Gold 1: Top Skills
+        # Gold Table 1: Exploded skill demand rankings
         top_skills_df = (
             silver_df.withColumn("skill", F.explode(F.col("skills")))
             .groupBy("run_timestamp", "skill")
@@ -250,7 +367,7 @@ def run_transformation(
         top_skills_df.write.mode("overwrite").partitionBy("run_timestamp").parquet(str(top_skills_out))
         cleanup_previous_parquet_partitions(top_skills_out, keep_partition=f"run_timestamp={ts}")
 
-        # Gold 2: Source Summary
+        # Gold Table 2: Source volume, remote ratio, and EUR salary benchmarks
         source_summary_df = (
             silver_df.groupBy("run_timestamp", "source")
             .agg(
@@ -265,7 +382,12 @@ def run_transformation(
         source_summary_df.write.mode("overwrite").partitionBy("run_timestamp").parquet(str(source_summary_out))
         cleanup_previous_parquet_partitions(source_summary_out, keep_partition=f"run_timestamp={ts}")
 
-        logger.info("Transformation complete: valid=%d, dropped=%d -> %s", quality_report["rows_valid"], quality_report["rows_dropped"], silver_dir)
+        logger.info(
+            "Transformation complete: valid=%d, dropped=%d -> %s",
+            quality_report["rows_valid"],
+            quality_report["rows_dropped"],
+            silver_dir,
+        )
 
         if metrics is not None:
             metrics["silver"] = quality_report

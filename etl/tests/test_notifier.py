@@ -1,9 +1,12 @@
+"""Unit tests for ETL observability payload formatting and event/webhook dispatch."""
+
 from unittest.mock import MagicMock, patch
 
-from etl.src.observability.notifier import build_webhook_payload, send_pipeline_alert
+from src.observability.notifier import build_webhook_payload, send_pipeline_alert
 
 
-def test_build_webhook_payload_formats_discord_and_slack():
+def test_build_webhook_payload_formats_discord_and_slack() -> None:
+    """Verifies platform-specific JSON body keys (``content`` vs ``text``) for Discord and Slack."""
     sample_metrics = {
         "pipeline": "job_market_etl",
         "run_timestamp": "2026-11-28T12-00-00Z",
@@ -29,19 +32,30 @@ def test_build_webhook_payload_formats_discord_and_slack():
     assert "SUCCESS" in slack_payload["text"]
 
 
-def test_send_pipeline_alert_skips_when_webhook_unset():
-    sent = send_pipeline_alert({"status": "SUCCESS"}, webhook_url="")
+def test_send_pipeline_alert_skips_when_endpoints_unset(monkeypatch) -> None:
+    """Ensures delivery is skipped cleanly when neither EVENT_BUS_URL nor WEBHOOK_URL is configured."""
+    monkeypatch.delenv("EVENT_BUS_URL", raising=False)
+    monkeypatch.delenv("WEBHOOK_URL", raising=False)
+
+    sent = send_pipeline_alert({"status": "SUCCESS"}, webhook_url="", event_bus_url="")
     assert sent is False
 
 
-def test_send_pipeline_alert_posts_failure_notification():
+def test_send_pipeline_alert_posts_failure_notification(monkeypatch) -> None:
+    """Verifies fallback HTTP POST dispatch to a webhook when a pipeline run fails."""
+    monkeypatch.delenv("EVENT_BUS_URL", raising=False)
     mock_resp = MagicMock()
     mock_resp.raise_for_status.return_value = None
 
     with patch("src.observability.notifier.requests.post", return_value=mock_resp) as post_mock:
         sent = send_pipeline_alert(
-            {"status": "FAILED", "run_timestamp": "2026-11-28T12-00-00Z", "error": "Upstream timeout"},
+            {
+                "status": "FAILED",
+                "run_timestamp": "2026-11-28T12-00-00Z",
+                "error": "Upstream timeout",
+            },
             webhook_url="https://discord.com/api/webhooks/123/abc",
+            event_bus_url="",
         )
 
     assert sent is True

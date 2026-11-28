@@ -1,3 +1,9 @@
+"""Explicit PySpark StructType schema contracts for Bronze and Silver datasets.
+
+Defining explicit schemas prevents expensive schema-inference passes on raw JSON
+files and documents the structural contract between ingestion and transformation.
+"""
+
 from pyspark.sql.types import (
     ArrayType,
     BooleanType,
@@ -9,7 +15,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-# Raw schema for Remotive API payload (data/bronze/YYYY-MM-DD/remotive.json)
+# Raw schema for Remotive API payloads (data/bronze/<run_timestamp>/remotive.jsonl)
 REMOTIVE_RAW_SCHEMA = StructType(
     [
         StructField("id", IntegerType(), nullable=False),
@@ -25,7 +31,7 @@ REMOTIVE_RAW_SCHEMA = StructType(
     ]
 )
 
-# Raw schema for Arbeitnow API payload (data/bronze/YYYY-MM-DD/arbeitnow.json)
+# Raw schema for Arbeitnow API payloads (data/bronze/<run_timestamp>/arbeitnow.jsonl)
 ARBEITNOW_RAW_SCHEMA = StructType(
     [
         StructField("slug", StringType(), nullable=False),
@@ -40,7 +46,7 @@ ARBEITNOW_RAW_SCHEMA = StructType(
     ]
 )
 
-# Raw schema for Frankfurter FX rates (data/bronze/YYYY-MM-DD/fx_rates.json)
+# Raw schema for Frankfurter FX rates (data/bronze/<run_timestamp>/fx_rates.jsonl)
 FX_RATES_SCHEMA = StructType(
     [
         StructField("base", StringType(), nullable=False),

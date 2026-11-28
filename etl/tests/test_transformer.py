@@ -1,68 +1,56 @@
+"""Unit and integration tests for PySpark Silver cleansing and Gold aggregations."""
+
 import json
 from pathlib import Path
 
-import pytest
 from pyspark.sql import SparkSession
-from pyspark.sql import functions as F
 
-from etl.src.transform.quality import validate_and_clean_silver
-from etl.src.transform.transformer import (
-    REMOTIVE_JSONL_SCHEMA,
-    _parse_salary_columns,
+from src.schemas.job_schemas import REMOTIVE_RAW_SCHEMA
+from src.transform.quality import validate_and_clean_silver
+from src.transform.transformer import (
+    parse_salary_string,
     run_transformation,
     transform_remotive,
 )
 
 
-def test_transform_remotive_normalizes_skills_and_generates_deterministic_id(spark: SparkSession):
+def test_transform_remotive_normalizes_skills_and_generates_deterministic_id(
+    spark: SparkSession,
+) -> None:
+    """Verifies field trimming, skill deduplication, and 16-char SHA-256 surrogate key generation."""
     raw_data = [
         {
-            "id": "555",
+            "id": 555,
             "url": "https://example.com/job/555",
             "title": "  Senior Data Engineer  ",
             "company_name": "  DataCorp  ",
             "category": "Data",
             "tags": [" Python ", "SPARK", "python", "", "  "],
             "job_type": "full_time",
-            "publication_date": "2026-11-28T12-00-00ZT10:00:00",
+            "publication_date": "2026-11-28T10:00:00",
             "candidate_required_location": "Europe",
             "salary": "$90k - $120k",
         }
     ]
-    df_raw = spark.createDataFrame(raw_data, schema=REMOTIVE_JSONL_SCHEMA)
-    result = transform_remotive(df_raw, F.current_timestamp()).collect()[0]
+    df_raw = spark.createDataFrame(raw_data, schema=REMOTIVE_RAW_SCHEMA)
+    result = transform_remotive(df_raw, "2026-11-28T12-00-00Z").collect()[0]
 
     assert result["title"] == "Senior Data Engineer"
     assert result["company"] == "DataCorp"
     assert result["is_remote"] is True
-    assert result["skills"] == ["python", "spark"]
-    assert len(result["job_id"]) == 64
+    assert result["skills"] == ["python", "spark", "data"]
+    assert len(result["job_id"]) == 16
 
 
-def test_parse_salary_columns_extracts_currency_and_k_suffix(spark: SparkSession):
-    df = spark.createDataFrame(
-        [
-            ("$80k - $120k",),
-            ("€60,000 - €75,000",),
-            (None,),
-        ],
-        ["salary_raw"],
-    )
-    rows = _parse_salary_columns(df).collect()
-
-    assert rows[0]["salary_currency"] == "USD"
-    assert rows[0]["salary_min_orig"] == 80000.0
-    assert rows[0]["salary_max_orig"] == 120000.0
-
-    assert rows[1]["salary_currency"] == "EUR"
-    assert rows[1]["salary_min_orig"] == 60000.0
-    assert rows[1]["salary_max_orig"] == 75000.0
-
-    assert rows[2]["salary_min_orig"] is None
-    assert rows[2]["salary_max_orig"] is None
+def test_parse_salary_string_extracts_currency_and_k_suffix() -> None:
+    """Tests salary regex parser across USD shorthand, formatted EUR, and null values."""
+    assert parse_salary_string("$80k - $120k") == ("USD", 80000.0, 120000.0)
+    assert parse_salary_string("€60,000 - €75,000") == ("EUR", 60000.0, 75000.0)
+    assert parse_salary_string(None) == (None, None, None)
 
 
-def test_validate_and_clean_silver_enforces_quality_rules(spark: SparkSession):
+def test_validate_and_clean_silver_enforces_quality_rules(spark: SparkSession) -> None:
+    """Verifies mandatory field filtering, deduplication, and inverted salary sanitization."""
     rows = [
         ("id-1", "remotive", "Data Engineer", "Acme", 80000.0, 100000.0),
         ("id-1", "remotive", "Data Engineer Duplicate", "Acme", 80000.0, 100000.0),
@@ -87,7 +75,10 @@ def test_validate_and_clean_silver_enforces_quality_rules(spark: SparkSession):
     assert cleaned_rows["id-3"]["salary_max_eur"] is None
 
 
-def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSession, tmp_path: Path):
+def test_run_transformation_end_to_end_writes_silver_and_gold(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    """Runs full Bronze -> Silver -> Gold Parquet materialization and verifies Gold aggregates."""
     run_timestamp = "2026-11-28T12-00-00Z"
     bronze_dir = tmp_path / "bronze" / run_timestamp
     bronze_dir.mkdir(parents=True)
@@ -102,7 +93,7 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
                 "category": "Data",
                 "tags": ["python", "pyspark"],
                 "job_type": "full_time",
-                "publication_date": "2026-11-28T12-00-00ZT08:00:00",
+                "publication_date": "2026-11-28T08:00:00",
                 "candidate_required_location": "Remote",
                 "salary": "$100k - $120k",
             }
@@ -121,7 +112,7 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
                 "tags": ["python", "docker"],
                 "job_types": ["Full-time"],
                 "location": "Berlin",
-                "created_at": "1732350000",
+                "created_at": 1732350000,
             }
         )
         + "\n",
@@ -130,28 +121,32 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
     (bronze_dir / "fx_rates.jsonl").write_text(
         "\n".join(
             [
-                json.dumps({"base": "EUR", "date": run_timestamp, "currency": "EUR", "rate_to_eur": 1.0}),
-                json.dumps({"base": "EUR", "date": run_timestamp, "currency": "USD", "rate_to_eur": 0.9}),
+                json.dumps({"currency": "EUR", "to_eur_rate": 1.0, "date": "2026-11-28"}),
+                json.dumps({"currency": "USD", "to_eur_rate": 0.9, "date": "2026-11-28"}),
             ]
         )
         + "\n",
         encoding="utf-8",
     )
 
-    metrics_file = tmp_path / "metrics" / "last_run.json"
-    result = run_transformation(
+    metrics_dict: dict = {}
+    silver_dir = tmp_path / "silver" / "jobs"
+    gold_dir = tmp_path / "gold"
+
+    report = run_transformation(
+        bronze_dir=str(bronze_dir),
+        silver_dir=str(silver_dir),
+        gold_dir=str(gold_dir),
         run_timestamp=run_timestamp,
-        bronze_base_dir=tmp_path / "bronze",
-        silver_base_dir=tmp_path / "silver",
-        gold_base_dir=tmp_path / "gold",
-        metrics_path=metrics_file,
+        metrics=metrics_dict,
         spark=spark,
     )
 
-    assert result["status"] == "SUCCESS"
-    assert result["silver"]["rows_valid"] == 2
+    assert report["passed"] is True
+    assert report["rows_valid"] == 2
+    assert metrics_dict["silver"]["rows_valid"] == 2
 
-    top_skills = spark.read.parquet(str(tmp_path / "gold" / "top_skills")).collect()
+    top_skills = spark.read.parquet(str(gold_dir / "top_skills")).collect()
     skills_counts = {row["skill"]: row["job_count"] for row in top_skills}
     assert skills_counts["python"] == 2
     assert skills_counts["pyspark"] == 1

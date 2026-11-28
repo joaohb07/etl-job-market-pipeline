@@ -1,3 +1,11 @@
+"""End-to-end ETL pipeline orchestrator for the Job Market Data Lake.
+
+Coordinates sequential execution across the Medallion architecture stages:
+1. Extract raw job listings and FX rates into the Bronze layer.
+2. Transform, deduplicate, and aggregate datasets via PySpark into Silver and Gold.
+3. Persist telemetry metrics and publish lifecycle events to the notification bus.
+"""
+
 import json
 import logging
 import os
@@ -18,7 +26,21 @@ def run_pipeline(
     run_timestamp: str | None = None,
     metrics_path: str | Path = "metrics/last_run.json",
 ) -> dict[str, Any]:
-    """Orquestra o fluxo completo: Extração (Bronze) -> Transformação PySpark (Silver/Gold) -> Alertas."""
+    """Executes a complete ETL pipeline run and dispatches observability alerts.
+
+    Args:
+        run_timestamp: Optional UTC partition identifier (e.g., ``2026-11-28T12-00-00Z``).
+            Defaults to the ``RUN_TIMESTAMP`` environment variable or current UTC time.
+        metrics_path: Filesystem destination for the JSON execution telemetry summary.
+
+    Returns:
+        A dictionary containing execution timestamps, stage durations, row counts,
+        and final pipeline status (``SUCCESS`` or ``FAILED``).
+
+    Raises:
+        Exception: Re-raises any unhandled extraction or transformation error after
+            persisting failure metrics and emitting a failure alert event.
+    """
     ts = (
         run_timestamp
         or os.getenv("RUN_TIMESTAMP")
@@ -31,16 +53,20 @@ def run_pipeline(
 
     try:
         logger.info("Starting ETL pipeline for run_timestamp=%s", ts)
+
+        # Stage 1: Raw API ingestion into Bronze JSONL snapshots
         bronze_dir = run_extraction(run_timestamp=ts, metrics=tracker.data)
         tracker.finalize("RUNNING")
         tracker.save(str(metrics_file))
 
+        # Stage 2: PySpark cleansing, FX normalization, and Silver/Gold Parquet writes
         run_transformation(
             bronze_dir=str(bronze_dir),
             run_timestamp=ts,
             metrics=tracker.data,
         )
 
+        # Stage 3: Finalize telemetry and publish completion event
         total_ms = round((datetime.now(timezone.utc) - started_at).total_seconds() * 1000, 1)
         final_metrics = tracker.finalize("SUCCESS")
         final_metrics["total_pipeline_duration_ms"] = total_ms

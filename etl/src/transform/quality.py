@@ -1,10 +1,25 @@
+"""Data quality validation rules and structured audit reporting for the Silver layer."""
+
 from dataclasses import asdict, dataclass
+
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
 
 @dataclass
 class DataQualityReport:
+    """Structured audit summary produced during Silver dataset validation.
+
+    Attributes:
+        total_input_rows: Total records entering validation.
+        duplicates_removed: Records dropped due to duplicate ``job_id`` hashes.
+        invalid_required_fields: Records dropped due to missing ``job_id``, ``title``, or ``company``.
+        invalid_salary_ranges_sanitized: Records whose salary bounds were nullified due to ``min > max`` or ``<= 0``.
+        rows_valid: Total clean records passing all Silver quality gates.
+        rows_dropped: Total records excluded across all quality checks.
+        passed: ``True`` if at least one valid record remains; otherwise ``False``.
+    """
+
     total_input_rows: int
     duplicates_removed: int
     invalid_required_fields: int
@@ -15,15 +30,17 @@ class DataQualityReport:
 
 
 def validate_and_clean_silver(df: DataFrame) -> tuple[DataFrame, DataQualityReport]:
-    """
-    Executa verificações de qualidade de dados no DataFrame Silver:
-    1. Garante campos obrigatórios (job_id, title, company) não nulos/vazios.
-    2. Remove duplicados por job_id.
-    3. Sanitiza intervalos salariais inconsistentes (min > max ou valores <= 0).
+    """Validates mandatory attributes, deduplicates records, and sanitizes salaries.
+
+    Args:
+        df: Candidate Silver Spark DataFrame.
+
+    Returns:
+        A tuple containing the validated DataFrame and its ``DataQualityReport``.
     """
     total_input = df.count()
 
-    # 1. Validação de campos obrigatórios não vazios
+    # Gate 1: Enforce non-null, non-blank mandatory attributes
     valid_required_cond = (
         F.col("job_id").isNotNull()
         & (F.trim(F.col("job_id")) != "")
@@ -36,12 +53,12 @@ def validate_and_clean_silver(df: DataFrame) -> tuple[DataFrame, DataQualityRepo
     after_non_null = df_non_null.count()
     invalid_required = total_input - after_non_null
 
-    # 2. Deduplicação por chave determinística job_id
+    # Gate 2: Deduplicate using deterministic SHA-256 job_id
     df_dedup = df_non_null.dropDuplicates(["job_id"])
     after_dedup = df_dedup.count()
     duplicates_removed = after_non_null - after_dedup
 
-    # 3. Sanitização de salários inválidos (<= 0 ou min > max)
+    # Gate 3: Nullify non-positive or inverted salary ranges (min > max)
     invalid_salary_cond = (
         (F.col("salary_min_eur").isNotNull() & (F.col("salary_min_eur") <= 0))
         | (F.col("salary_max_eur").isNotNull() & (F.col("salary_max_eur") <= 0))
@@ -87,4 +104,12 @@ def validate_and_clean_silver(df: DataFrame) -> tuple[DataFrame, DataQualityRepo
 
 
 def report_to_dict(report: DataQualityReport) -> dict:
+    """Serializes a ``DataQualityReport`` dataclass into a plain dictionary.
+
+    Args:
+        report: Quality audit instance.
+
+    Returns:
+        Dictionary representation suitable for JSON telemetry persistence.
+    """
     return asdict(report)
