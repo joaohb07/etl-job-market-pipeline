@@ -1,57 +1,4 @@
-services:
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: job-market-rabbitmq
-    restart: unless-stopped
-    environment:
-      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-guest}
-      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASS:-guest}
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
-    networks:
-      - job-market-net
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  notification-service:
-    build: ./notification-service
-    container_name: job-market-notifier
-    restart: unless-stopped
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      - PORT=4000
-      - RABBITMQ_URL=amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672
-      - NOTIFY_ON_SUCCESS=${NOTIFY_ON_SUCCESS:-true}
-      - NOTIFICATIONS_PATH=/app/metrics/notifications.json
-    volumes:
-      - ./metrics:/app/metrics
-    networks:
-      - job-market-net
-
-  job-market-etl:
-    build: ./etl
-    container_name: job-market-etl
-    restart: unless-stopped
-    depends_on:
-      notification-service:
-        condition: service_started
-    environment:
-      - RUN_MODE=${RUN_MODE:-scheduled}
-      - SCHEDULE_INTERVAL_SECONDS=${SCHEDULE_INTERVAL_SECONDS:-21600}
-      - SCHEDULE_CONFIG_PATH=/app/metrics/schedule_config.json
-      - EVENT_BUS_URL=http://notification-service:4000/events
-    volumes:
-      - ./data:/app/data
-      - ./metrics:/app/metrics
-    networks:
-      - job-market-net
-
-  dashboard:
+dashboard:
     build: ./dashboard
     container_name: job-market-dashboard
     restart: unless-stopped
@@ -71,6 +18,7 @@ services:
       - ./metrics:/app/metrics
     networks:
       - job-market-net
+      - global-proxy
 
 volumes:
   rabbitmq_data:
@@ -78,3 +26,5 @@ volumes:
 networks:
   job-market-net:
     driver: bridge
+  global-proxy:
+    external: true
