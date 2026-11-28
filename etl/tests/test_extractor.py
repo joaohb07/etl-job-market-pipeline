@@ -25,7 +25,7 @@ def test_extract_fx_rates_inverts_eur_base_rates():
     session.get.return_value = _mock_response(
         {
             "base": "EUR",
-            "date": "2026-11-23",
+            "date": "2026-11-28T12-00-00Z",
             "rates": {"USD": 1.10, "GBP": 0.85},
         }
     )
@@ -62,7 +62,7 @@ def test_run_extraction_writes_jsonl_and_updates_metrics(tmp_path: Path):
                 )
             return _mock_response({"data": []})
         if "frankfurter.app" in url:
-            return _mock_response({"base": "EUR", "date": "2026-11-23", "rates": {"USD": 1.10}})
+            return _mock_response({"base": "EUR", "date": "2026-11-28T12-00-00Z", "rates": {"USD": 1.10}})
         raise AssertionError(f"Unexpected URL: {url}")
 
     session.get.side_effect = side_effect
@@ -71,11 +71,11 @@ def test_run_extraction_writes_jsonl_and_updates_metrics(tmp_path: Path):
     with patch("etl.src.extract.extractor._build_session", return_value=session):
         out_dir = run_extraction(
             bronze_base_dir=str(tmp_path / "bronze"),
-            run_date="2026-11-23",
+            run_timestamp="2026-11-28T12-00-00Z",
             metrics=metrics,
         )
 
-    assert out_dir == tmp_path / "bronze" / "2026-11-23"
+    assert out_dir == tmp_path / "bronze" / "2026-11-28T12-00-00Z"
     remotive_lines = (out_dir / "remotive.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(remotive_lines) == 1
     assert json.loads(remotive_lines[0])["id"] == 101
@@ -91,4 +91,4 @@ def test_run_extraction_raises_on_upstream_api_failure(tmp_path: Path):
 
     with patch("etl.src.extract.extractor._build_session", return_value=session):
         with pytest.raises(requests.HTTPError):
-            run_extraction(bronze_base_dir=str(tmp_path / "bronze"), run_date="2026-11-23")
+            run_extraction(bronze_base_dir=str(tmp_path / "bronze"), run_timestamp="2026-11-28T12-00-00Z")

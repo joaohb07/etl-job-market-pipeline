@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -8,128 +10,128 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from etl.src.observability.metrics import PipelineMetrics
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-)
 logger = logging.getLogger("extractor")
 
-REMOTIVE_URL = "https://remotive.com/api/remote-jobs"
+REMOTIVE_URL = "https://remotive.com/api/remote-jobs?limit=100"
 ARBEITNOW_URL = "https://www.arbeitnow.com/api/job-board-api"
-FRANKFURTER_URL = "https://api.frankfurter.app/latest?from=EUR&to=USD,GBP,CAD,CHF"
+FRANKFURTER_URL = "https://api.frankfurter.app/latest?from=EUR&to=USD,GBP,CAD,AUD,CHF"
 
 
 def _build_session() -> requests.Session:
     session = requests.Session()
-    retries = Retry(
+    retry = Retry(
         total=3,
-        backoff_factor=0.5,
+        backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
     )
-    adapter = HTTPAdapter(max_retries=retries)
+    adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update({"User-Agent": "etl-job-market-pipeline/1.0"})
+    session.headers.update({"User-Agent": "job-market-etl/1.0"})
     return session
 
 
-def _write_jsonl(records: List[Dict[str, Any]], output_path: Path) -> None:
-    """Writes records in JSON Lines format (1 JSON object per line) for native Spark ingestion."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as f:
-        for record in records:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-
-def extract_remotive(session: requests.Session, max_records: int = 500) -> List[Dict[str, Any]]:
+def fetch_remotive_jobs(session: requests.Session) -> List[Dict[str, Any]]:
     logger.info("Fetching jobs from Remotive API...")
-    response = session.get(REMOTIVE_URL, params={"limit": max_records}, timeout=15)
-    response.raise_for_status()
-    jobs = response.json().get("jobs", [])[:max_records]
-    return jobs
+    resp = session.get(REMOTIVE_URL, timeout=20)
+    resp.raise_for_status()
+    return resp.json().get("jobs", [])
 
 
-def extract_arbeitnow(session: requests.Session, max_pages: int = 3) -> List[Dict[str, Any]]:
+def fetch_arbeitnow_jobs(session: requests.Session, max_pages: int = 3) -> List[Dict[str, Any]]:
     logger.info("Fetching jobs from Arbeitnow API...")
-    collected: List[Dict[str, Any]] = []
-    for page in range(1, max_pages + 1):
-        response = session.get(ARBEITNOW_URL, params={"page": page}, timeout=15)
-        response.raise_for_status()
-        batch = response.json().get("data", [])
-        if not batch:
-            break
-        collected.extend(batch)
-    return collected
+    all_jobs: List[Dict[str, Any]] = []
+    next_url: Optional[str] = ARBEITNOW_URL
+    pages = 0
+    while next_url and pages < max_pages:
+        resp = session.get(next_url, timeout=20)
+        resp.raise_for_status()
+        body = resp.json()
+        all_jobs.extend(body.get("data", []))
+        next_url = body.get("links", {}).get("next")
+        pages += 1
+    return all_jobs
 
 
-def extract_fx_rates(session: requests.Session) -> List[Dict[str, Any]]:
-    """Fetches EUR reference rates and flattens them into rows for Spark broadcast join."""
+def fetch_fx_rates(session: requests.Session) -> List[Dict[str, Any]]:
     logger.info("Fetching FX reference rates from Frankfurter API...")
-    response = session.get(FRANKFURTER_URL, timeout=15)
-    response.raise_for_status()
-    payload = response.json()
-    base = payload.get("base", "EUR")
-    rate_date = payload.get("date", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
-    rates = payload.get("rates", {})
-
-    rows = [{"base": base, "date": rate_date, "currency": "EUR", "rate_to_eur": 1.0}]
-    for currency, rate_from_eur in rates.items():
+    resp = session.get(FRANKFURTER_URL, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    eur_rates = data.get("rates", {})
+    records = [{"currency": "EUR", "to_eur_rate": 1.0, "date": data.get("date")}]
+    for currency, rate_from_eur in eur_rates.items():
         if rate_from_eur and rate_from_eur > 0:
-            rows.append(
+            records.append(
                 {
-                    "base": base,
-                    "date": rate_date,
                     "currency": currency,
-                    "rate_to_eur": round(1.0 / float(rate_from_eur), 6),
+                    "to_eur_rate": round(1.0 / float(rate_from_eur), 6),
+                    "date": data.get("date"),
                 }
             )
-    return rows
+    return records
+
+
+def _write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def cleanup_previous_snapshots(base_dir: Path, keep_name: str) -> None:
+    """Removes older partition/snapshot directories so only the latest snapshot remains on disk."""
+    if not base_dir.exists():
+        return
+    for child in base_dir.iterdir():
+        if child.is_dir() and child.name != keep_name:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def run_extraction(
     bronze_base_dir: str = "data/bronze",
-    run_date: Optional[str] = None,
-    metrics: Optional[PipelineMetrics] = None,
+    run_timestamp: Optional[str] = None,
+    metrics: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    target_date = run_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    partition_dir = Path(bronze_base_dir) / target_date
+    ts = run_timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+    bronze_root = Path(bronze_base_dir)
+    out_dir = bronze_root / ts
+
     session = _build_session()
-    tracker = metrics or PipelineMetrics()
+    remotive_rows = fetch_remotive_jobs(session)
+    arbeitnow_rows = fetch_arbeitnow_jobs(session)
+    fx_rows = fetch_fx_rates(session)
 
-    remotive_jobs = extract_remotive(session)
-    remotive_path = partition_dir / "remotive.jsonl"
-    _write_jsonl(remotive_jobs, remotive_path)
-    tracker.record_source("remotive", len(remotive_jobs), str(remotive_path))
+    _write_jsonl(out_dir / "remotive.jsonl", remotive_rows)
+    _write_jsonl(out_dir / "arbeitnow.jsonl", arbeitnow_rows)
+    _write_jsonl(out_dir / "fx_rates.jsonl", fx_rows)
 
-    arbeitnow_jobs = extract_arbeitnow(session)
-    arbeitnow_path = partition_dir / "arbeitnow.jsonl"
-    _write_jsonl(arbeitnow_jobs, arbeitnow_path)
-    tracker.record_source("arbeitnow", len(arbeitnow_jobs), str(arbeitnow_path))
-
-    fx_rows = extract_fx_rates(session)
-    fx_path = partition_dir / "fx_rates.jsonl"
-    _write_jsonl(fx_rows, fx_path)
-    tracker.record_source("fx_rates", len(fx_rows), str(fx_path))
+    # Purga snapshots Bronze anteriores para manter consumo de disco constante
+    cleanup_previous_snapshots(bronze_root, keep_name=ts)
 
     logger.info(
         "Extraction complete: remotive=%d, arbeitnow=%d, fx_rates=%d -> %s",
-        len(remotive_jobs),
-        len(arbeitnow_jobs),
+        len(remotive_rows),
+        len(arbeitnow_rows),
         len(fx_rows),
-        partition_dir,
+        out_dir,
     )
-    return partition_dir
 
+    if metrics is not None:
+        metrics["sources"] = {
+            "remotive": {
+                "rows_extracted": len(remotive_rows),
+                "bronze_path": str(out_dir / "remotive.jsonl"),
+            },
+            "arbeitnow": {
+                "rows_extracted": len(arbeitnow_rows),
+                "bronze_path": str(out_dir / "arbeitnow.jsonl"),
+            },
+            "fx_rates": {
+                "rows_extracted": len(fx_rows),
+                "bronze_path": str(out_dir / "fx_rates.jsonl"),
+            },
+        }
 
-if __name__ == "__main__":
-    m = PipelineMetrics()
-    try:
-        run_extraction(metrics=m)
-        m.finalize("SUCCESS")
-    except Exception as exc:
-        m.finalize("FAILED", error=str(exc))
-        raise
-    finally:
-        m.save()
+    return out_dir

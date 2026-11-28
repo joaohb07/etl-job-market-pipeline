@@ -24,7 +24,7 @@ def test_transform_remotive_normalizes_skills_and_generates_deterministic_id(spa
             "category": "Data",
             "tags": [" Python ", "SPARK", "python", "", "  "],
             "job_type": "full_time",
-            "publication_date": "2026-11-23T10:00:00",
+            "publication_date": "2026-11-28T12-00-00ZT10:00:00",
             "candidate_required_location": "Europe",
             "salary": "$90k - $120k",
         }
@@ -88,8 +88,8 @@ def test_validate_and_clean_silver_enforces_quality_rules(spark: SparkSession):
 
 
 def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSession, tmp_path: Path):
-    run_date = "2026-11-23"
-    bronze_dir = tmp_path / "bronze" / run_date
+    run_timestamp = "2026-11-28T12-00-00Z"
+    bronze_dir = tmp_path / "bronze" / run_timestamp
     bronze_dir.mkdir(parents=True)
 
     (bronze_dir / "remotive.jsonl").write_text(
@@ -102,7 +102,7 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
                 "category": "Data",
                 "tags": ["python", "pyspark"],
                 "job_type": "full_time",
-                "publication_date": "2026-11-23T08:00:00",
+                "publication_date": "2026-11-28T12-00-00ZT08:00:00",
                 "candidate_required_location": "Remote",
                 "salary": "$100k - $120k",
             }
@@ -130,8 +130,8 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
     (bronze_dir / "fx_rates.jsonl").write_text(
         "\n".join(
             [
-                json.dumps({"base": "EUR", "date": run_date, "currency": "EUR", "rate_to_eur": 1.0}),
-                json.dumps({"base": "EUR", "date": run_date, "currency": "USD", "rate_to_eur": 0.9}),
+                json.dumps({"base": "EUR", "date": run_timestamp, "currency": "EUR", "rate_to_eur": 1.0}),
+                json.dumps({"base": "EUR", "date": run_timestamp, "currency": "USD", "rate_to_eur": 0.9}),
             ]
         )
         + "\n",
@@ -140,7 +140,7 @@ def test_run_transformation_end_to_end_writes_silver_and_gold(spark: SparkSessio
 
     metrics_file = tmp_path / "metrics" / "last_run.json"
     result = run_transformation(
-        run_date=run_date,
+        run_timestamp=run_timestamp,
         bronze_base_dir=tmp_path / "bronze",
         silver_base_dir=tmp_path / "silver",
         gold_base_dir=tmp_path / "gold",

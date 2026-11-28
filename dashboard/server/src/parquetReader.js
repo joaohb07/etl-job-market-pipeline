@@ -72,7 +72,7 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
   if (!hasParquetFiles(goldSkillsDir) || !hasParquetFiles(goldSummaryDir)) {
     return {
       available: false,
-      latestRunDate: null,
+      latestRunTimestamp: null,
       kpis: { totalJobs: 0, remoteJobs: 0, remoteSharePct: 0, avgSalaryMinEur: null, avgSalaryMaxEur: null },
       sources: [],
       topSkills: [],
@@ -83,12 +83,12 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
   const summaryGlob = path.join(goldSummaryDir, '**', '*.parquet').replace(/\\/g, '/');
 
   const latestRows = await runQuery(
-    `SELECT CAST(MAX(run_date) AS VARCHAR) AS latest_run_date FROM read_parquet('${summaryGlob}', hive_partitioning = true)`
+    `SELECT CAST(MAX(run_timestamp) AS VARCHAR) AS latest_run_timestamp FROM read_parquet('${summaryGlob}', hive_partitioning = true)`
   );
-  const latestRunDate = latestRows[0]?.latest_run_date || null;
+  const latestRunTimestamp = latestRows[0]?.latest_run_timestamp || null;
 
-  if (!latestRunDate) {
-    return { available: false, latestRunDate: null, kpis: {}, sources: [], topSkills: [] };
+  if (!latestRunTimestamp) {
+    return { available: false, latestRunTimestamp: null, kpis: {}, sources: [], topSkills: [] };
   }
 
   const sources = await runQuery(
@@ -100,9 +100,9 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
        avg_salary_min_eur AS avgSalaryMinEur,
        avg_salary_max_eur AS avgSalaryMaxEur
      FROM read_parquet('${summaryGlob}', hive_partitioning = true)
-     WHERE run_date = $1
+     WHERE run_timestamp = $1
      ORDER BY total_jobs DESC`,
-    [latestRunDate]
+    [latestRunTimestamp]
   );
 
   const topSkills = await runQuery(
@@ -110,10 +110,10 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
        skill,
        job_count AS jobCount
      FROM read_parquet('${skillsGlob}', hive_partitioning = true)
-     WHERE run_date = $1
+     WHERE run_timestamp = $1
      ORDER BY job_count DESC, skill ASC
      LIMIT 15`,
-    [latestRunDate]
+    [latestRunTimestamp]
   );
 
   const totalJobs = sources.reduce((acc, s) => acc + (s.totalJobs || 0), 0);
@@ -131,7 +131,7 @@ export async function getOverviewAnalytics(dataDir = process.env.DATA_DIR || '/a
 
   return {
     available: true,
-    latestRunDate,
+    latestRunTimestamp,
     kpis: {
       totalJobs,
       remoteJobs,
@@ -155,15 +155,15 @@ export async function querySilverJobs(
 
   const silverGlob = path.join(silverDir, '**', '*.parquet').replace(/\\/g, '/');
   const latestRows = await runQuery(
-    `SELECT CAST(MAX(run_date) AS VARCHAR) AS latest_run_date FROM read_parquet('${silverGlob}', hive_partitioning = true)`
+    `SELECT CAST(MAX(run_timestamp) AS VARCHAR) AS latest_run_timestamp FROM read_parquet('${silverGlob}', hive_partitioning = true)`
   );
-  const latestRunDate = latestRows[0]?.latest_run_date;
-  if (!latestRunDate) {
+  const latestRunTimestamp = latestRows[0]?.latest_run_timestamp;
+  if (!latestRunTimestamp) {
     return { total: 0, jobs: [] };
   }
 
-  const conditions = ['run_date = $1'];
-  const params = [latestRunDate];
+  const conditions = ['run_timestamp = $1'];
+  const params = [latestRunTimestamp];
 
   if (source) {
     params.push(source.toLowerCase());

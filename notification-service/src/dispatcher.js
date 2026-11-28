@@ -1,13 +1,12 @@
 export function formatNotificationMessage(event) {
   const { type, payload = {}, timestamp } = event;
+  const runTs = payload.run_timestamp || payload.run_date || 'unknown';
 
   if (type === 'etl.pipeline.failed') {
-    const runDate = payload.run_date || 'unknown';
     const errorMsg = payload.error || 'Unknown pipeline error';
-    return `🚨 **Job Market ETL FAILED** (${runDate})\n• Error: \`${errorMsg}\`\n• Timestamp: ${timestamp}`;
+    return `🚨 **Job Market ETL FAILED** (\`${runTs}\`)\n• Error: \`${errorMsg}\`\n• Timestamp: ${timestamp}`;
   }
 
-  const runDate = payload.run_date || 'unknown';
   const validRows = payload.silver?.rows_valid ?? 0;
   const droppedRows = payload.silver?.rows_dropped ?? 0;
   const durationSec = payload.total_pipeline_duration_ms
@@ -19,7 +18,7 @@ export function formatNotificationMessage(event) {
     .join(' | ');
 
   return (
-    `✅ **Job Market ETL Completed** (${runDate})\n` +
+    `✅ **Job Market ETL Completed** (\`${runTs}\`)\n` +
     `• Valid Silver Jobs: **${validRows}** (dropped: ${droppedRows})\n` +
     `• Sources: ${sourcesSummary || 'N/A'}\n` +
     `• Duration: ${durationSec}s`
@@ -35,7 +34,6 @@ export async function dispatchToWebhook(event, fetchFn = fetch) {
   }
 
   if (!webhookUrl) {
-    // Sem webhook externo configurado: registra em audit log local e confirma entrega
     console.log(`[dispatcher] Audit-only delivery for ${event.eventId} (${event.type})`);
     return { delivered: true, skipped: false, channel: 'audit-log' };
   }

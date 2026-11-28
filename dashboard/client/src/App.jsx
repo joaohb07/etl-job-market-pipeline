@@ -14,6 +14,10 @@ import {
   XCircle,
 } from 'lucide-react';
 
+/**
+ * @param {*} val
+ * @returns
+ */
 function formatEur(val) {
   if (val === null || val === undefined) return 'N/A';
   return new Intl.NumberFormat('en-IE', {
@@ -107,9 +111,9 @@ export default function App() {
                 Job Market Data Lake & Analytics
               </h1>
               <p className="text-xs text-slate-400">
-                Medallion Architecture (PySpark + Parquet + DuckDB) • Run Date:{' '}
+                Medallion Architecture (PySpark + Parquet + DuckDB) • Snapshot Timestamp:{' '}
                 <span className="text-slate-200 font-mono">
-                  {overview?.latestRunDate || 'No partition'}
+                  {overview?.latestRunTimestamp || 'No partition'}
                 </span>
               </p>
             </div>

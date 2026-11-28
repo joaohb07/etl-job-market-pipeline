@@ -6,7 +6,7 @@ from etl.src.observability.notifier import build_webhook_payload, send_pipeline_
 def test_build_webhook_payload_formats_discord_and_slack():
     sample_metrics = {
         "pipeline": "job_market_etl",
-        "run_date": "2026-11-23",
+        "run_timestamp": "2026-11-28T12-00-00Z",
         "status": "SUCCESS",
         "total_pipeline_duration_ms": 12500.0,
         "sources": {
@@ -40,7 +40,7 @@ def test_send_pipeline_alert_posts_failure_notification():
 
     with patch("src.observability.notifier.requests.post", return_value=mock_resp) as post_mock:
         sent = send_pipeline_alert(
-            {"status": "FAILED", "run_date": "2026-11-23", "error": "Upstream timeout"},
+            {"status": "FAILED", "run_timestamp": "2026-11-28T12-00-00Z", "error": "Upstream timeout"},
             webhook_url="https://discord.com/api/webhooks/123/abc",
         )
 
