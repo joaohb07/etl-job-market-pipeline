@@ -1,3 +1,18 @@
+/**
+ * @fileoverview Event formatting and outbound delivery to Slack/Discord webhooks
+ * or local audit-log fallback when no webhook URL is configured.
+ */
+
+/**
+ * Formats an incoming pipeline domain event into a Markdown summary string
+ * compatible with Discord and Slack webhooks.
+ *
+ * @param {object} event - Domain event envelope.
+ * @param {string} event.type - Event routing key (e.g., ``etl.pipeline.completed`` or ``etl.pipeline.failed``).
+ * @param {object} [event.payload={}] - Execution telemetry metrics or error details.
+ * @param {string} [event.timestamp] - ISO-8601 timestamp when the event was published.
+ * @returns {string} Formatted Markdown alert message.
+ */
 export function formatNotificationMessage(event) {
   const { type, payload = {}, timestamp } = event;
   const runTs = payload.run_timestamp || payload.run_date || 'unknown';
@@ -25,6 +40,15 @@ export function formatNotificationMessage(event) {
   );
 }
 
+/**
+ * Dispatches a formatted event notification to the configured webhook endpoint.
+ * Falls back to audit-only logging if ``WEBHOOK_URL`` is unset, and skips success
+ * notifications when ``NOTIFY_ON_SUCCESS`` is set to ``false``.
+ *
+ * @param {object} event - Domain event envelope.
+ * @param {typeof fetch} [fetchFn=fetch] - HTTP fetch implementation (injectable for testing).
+ * @returns {Promise<{ delivered: boolean, skipped: boolean, channel?: string, reason?: string }>}
+ */
 export async function dispatchToWebhook(event, fetchFn = fetch) {
   const webhookUrl = process.env.WEBHOOK_URL || '';
   const notifyOnSuccess = (process.env.NOTIFY_ON_SUCCESS || 'true').toLowerCase() === 'true';
@@ -39,6 +63,7 @@ export async function dispatchToWebhook(event, fetchFn = fetch) {
   }
 
   const text = formatNotificationMessage(event);
+  // Slack incoming webhooks expect `{ text }`, whereas Discord webhooks expect `{ content }`
   const body = webhookUrl.includes('slack.com') ? { text } : { content: text };
 
   const res = await fetchFn(webhookUrl, {

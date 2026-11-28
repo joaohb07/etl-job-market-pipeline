@@ -1,9 +1,19 @@
+/**
+ * @fileoverview Unit and integration tests for the Notification Service HTTP producer
+ * and AMQP consumer retry / Dead Letter Queue (DLQ) workflows using Node's native test runner.
+ */
+
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/index.js';
 import { handleIncomingMessage, serviceStats } from '../src/consumer.js';
 import { DLX_EXCHANGE_NAME, RETRY_QUEUE } from '../src/broker.js';
 
+/**
+ * Creates an in-memory mock AMQP channel capturing published, queued, and acknowledged messages.
+ *
+ * @returns {object} Mock AMQP channel instance.
+ */
 function createMockChannel() {
   return {
     published: [],

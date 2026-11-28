@@ -1,3 +1,9 @@
+/**
+ * @fileoverview HTTP producer and observability API for the Notification Service.
+ * Exposes endpoints to ingest ETL events into RabbitMQ, inspect recent delivery history,
+ * check service health, and monitor Dead Letter Queue depth.
+ */
+
 import crypto from 'node:crypto';
 import express from 'express';
 import { fileURLToPath } from 'node:url';
@@ -8,10 +14,17 @@ import {
 } from './broker.js';
 import { serviceStats, startConsumer } from './consumer.js';
 
+/**
+ * Creates and configures the Express application instance.
+ *
+ * @param {() => import('amqplib').Channel | null} getChannel - Accessor returning the active AMQP channel.
+ * @returns {import('express').Express} Configured Express app.
+ */
 export function createApp(getChannel) {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  // Liveness and broker connectivity check
   app.get('/health', (_req, res) => {
     const channel = getChannel();
     const brokerConnected = Boolean(channel);
@@ -29,7 +42,7 @@ export function createApp(getChannel) {
     });
   });
 
-  // Producer endpoint: recebe eventos do ETL e publica na exchange RabbitMQ
+  // Producer endpoint: accepts domain events from the ETL pipeline and publishes them to RabbitMQ
   app.post('/events', (req, res) => {
     const channel = getChannel();
     if (!channel) {
@@ -64,13 +77,14 @@ export function createApp(getChannel) {
     });
   });
 
-  // Observabilidade: histórico recente de entregas e inspeção da DLQ
+  // Observability endpoint: returns aggregate counters and the recent delivery audit log
   app.get('/events/history', (_req, res) => {
     res.json({
       stats: serviceStats,
     });
   });
 
+  // Observability endpoint: inspects current message and consumer counts in the Dead Letter Queue
   app.get('/dlq', async (_req, res) => {
     const channel = getChannel();
     if (!channel) {
@@ -87,6 +101,7 @@ export function createApp(getChannel) {
   return app;
 }
 
+// Bootstrap HTTP server and AMQP worker only when executed directly as the main entrypoint
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const PORT = process.env.PORT || 4000;
   let activeChannel = null;
