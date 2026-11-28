@@ -1,6 +1,6 @@
 /**
  * @fileoverview HTTP producer and observability API for the Notification Service.
- * Exposes endpoints to ingest ETL events into RabbitMQ, inspect recent delivery history,
+ * Exposes endpoints to ingest ETL events into RabbitMQ, serve persisted in-app notifications,
  * check service health, and monitor Dead Letter Queue depth.
  */
 
@@ -12,7 +12,13 @@ import {
   EXCHANGE_NAME,
   connectBrokerWithRetry,
 } from './broker.js';
-import { serviceStats, startConsumer } from './consumer.js';
+import {
+  clearAllNotifications,
+  loadPersistedNotifications,
+  markNotificationsRead,
+  serviceStats,
+  startConsumer,
+} from './consumer.js';
 
 /**
  * Creates and configures the Express application instance.
@@ -28,10 +34,13 @@ export function createApp(getChannel) {
   app.get('/health', (_req, res) => {
     const channel = getChannel();
     const brokerConnected = Boolean(channel);
+    const unreadCount = serviceStats.notifications.filter((n) => !n.read).length;
+
     res.status(brokerConnected ? 200 : 503).json({
       service: 'notification-service',
       status: brokerConnected ? 'healthy' : 'degraded',
       brokerConnected,
+      unreadCount,
       stats: {
         published: serviceStats.published,
         processed: serviceStats.processed,
@@ -77,6 +86,33 @@ export function createApp(getChannel) {
     });
   });
 
+  // In-App Notifications Feed
+  app.get('/notifications', (_req, res) => {
+    const unreadCount = serviceStats.notifications.filter((n) => !n.read).length;
+    res.json({
+      unreadCount,
+      notifications: serviceStats.notifications,
+    });
+  });
+
+  // Mark all notifications as read
+  app.patch('/notifications/read-all', (_req, res) => {
+    const unreadCount = markNotificationsRead(null);
+    res.json({ unreadCount });
+  });
+
+  // Mark a single notification as read
+  app.patch('/notifications/:id/read', (req, res) => {
+    const unreadCount = markNotificationsRead(req.params.id);
+    res.json({ unreadCount });
+  });
+
+  // Clear notification feed
+  app.delete('/notifications', (_req, res) => {
+    clearAllNotifications();
+    res.json({ unreadCount: 0, notifications: [] });
+  });
+
   // Observability endpoint: returns aggregate counters and the recent delivery audit log
   app.get('/events/history', (_req, res) => {
     res.json({
@@ -101,11 +137,12 @@ export function createApp(getChannel) {
   return app;
 }
 
-// Bootstrap HTTP server and AMQP worker only when executed directly as the main entrypoint
+// Bootstrap HTTP server and AMQP worker only when executed directly as the main module
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const PORT = process.env.PORT || 4000;
   let activeChannel = null;
 
+  loadPersistedNotifications();
   const app = createApp(() => activeChannel);
 
   app.listen(PORT, async () => {

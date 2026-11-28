@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/index.js';
+import fs from 'node:fs';
+import os from 'node:os';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -66,5 +68,42 @@ describe('DuckDB Parquet Analytics API', () => {
     assert.equal(res.status, 200);
     assert.equal(body.etl.status, 'SUCCESS');
     assert.ok(body.etl.silver.rows_valid > 0);
+  });
+  it('reads and updates pipeline schedule config via GET and PUT /api/schedule', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-sched-'));
+    const schedulePath = path.join(tmpDir, 'schedule_config.json');
+    const schedApp = createApp({ dataDir: tmpDir, schedulePath });
+
+    const schedServer = await new Promise((resolve) => {
+      const s = schedApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const schedUrl = `http://127.0.0.1:${schedServer.address().port}`;
+
+    try {
+      const initialRes = await fetch(`${schedUrl}/api/schedule`);
+      const initialBody = await initialRes.json();
+      assert.equal(initialRes.status, 200);
+      assert.equal(initialBody.mode, 'scheduled');
+
+      const badRes = await fetch(`${schedUrl}/api/schedule`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'scheduled', intervalSeconds: 42 }),
+      });
+      assert.equal(badRes.status, 400);
+
+      const updatedRes = await fetch(`${schedUrl}/api/schedule`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'paused', intervalSeconds: 43200 }),
+      });
+      const updatedBody = await updatedRes.json();
+      assert.equal(updatedRes.status, 200);
+      assert.equal(updatedBody.mode, 'paused');
+      assert.equal(updatedBody.intervalSeconds, 43200);
+    } finally {
+      await new Promise((resolve) => schedServer.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

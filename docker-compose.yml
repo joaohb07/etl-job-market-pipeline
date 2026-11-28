@@ -26,13 +26,10 @@ services:
     environment:
       - PORT=4000
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672
-      - WEBHOOK_URL=${WEBHOOK_URL:-}
       - NOTIFY_ON_SUCCESS=${NOTIFY_ON_SUCCESS:-true}
-      - DATA_DIR=/app/data
-      - METRICS_PATH=/app/metrics/last_run.json
+      - NOTIFICATIONS_PATH=/app/metrics/notifications.json
     volumes:
-      - ./data:/app/data:ro
-      - ./metrics:/app/metrics:ro
+      - ./metrics:/app/metrics
     networks:
       - job-market-net
 
@@ -46,9 +43,8 @@ services:
     environment:
       - RUN_MODE=${RUN_MODE:-scheduled}
       - SCHEDULE_INTERVAL_SECONDS=${SCHEDULE_INTERVAL_SECONDS:-21600}
+      - SCHEDULE_CONFIG_PATH=/app/metrics/schedule_config.json
       - EVENT_BUS_URL=http://notification-service:4000/events
-      - WEBHOOK_URL=${WEBHOOK_URL:-}
-      - NOTIFY_ON_SUCCESS=${NOTIFY_ON_SUCCESS:-true}
     volumes:
       - ./data:/app/data
       - ./metrics:/app/metrics
@@ -68,10 +64,11 @@ services:
       - PORT=3000
       - DATA_DIR=/app/data
       - METRICS_PATH=/app/metrics/last_run.json
+      - SCHEDULE_CONFIG_PATH=/app/metrics/schedule_config.json
       - NOTIFIER_URL=http://notification-service:4000
     volumes:
       - ./data:/app/data:ro
-      - ./metrics:/app/metrics:ro
+      - ./metrics:/app/metrics
     networks:
       - job-market-net
 

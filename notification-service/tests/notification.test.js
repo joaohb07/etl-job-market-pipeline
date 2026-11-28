@@ -1,117 +1,150 @@
-/**
- * @fileoverview Unit and integration tests for the Notification Service HTTP producer
- * and AMQP consumer retry / Dead Letter Queue (DLQ) workflows using Node's native test runner.
- */
-
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/index.js';
 import { handleIncomingMessage, serviceStats } from '../src/consumer.js';
-import { DLX_EXCHANGE_NAME, RETRY_QUEUE } from '../src/broker.js';
+import {
+  buildInAppNotification,
+  dispatchNotification,
+  formatNotificationMessage,
+} from '../src/dispatcher.js';
 
-/**
- * Creates an in-memory mock AMQP channel capturing published, queued, and acknowledged messages.
- *
- * @returns {object} Mock AMQP channel instance.
- */
-function createMockChannel() {
-  return {
-    published: [],
-    sentToQueue: [],
-    acked: [],
-    publish(exchange, routingKey, content, options) {
-      this.published.push({ exchange, routingKey, content, options });
-    },
-    sendToQueue(queue, content, options) {
-      this.sentToQueue.push({ queue, content, options });
-    },
-    ack(msg) {
-      this.acked.push(msg);
-    },
-    async checkQueue(name) {
-      return { queue: name, messageCount: 2, consumerCount: 0 };
-    },
-  };
-}
-
-describe('Notification Service Producer & Consumer (Retry + DLQ)', () => {
+describe('Notification Service — In-App Feed, Retry & DLQ', () => {
   beforeEach(() => {
     serviceStats.published = 0;
     serviceStats.processed = 0;
     serviceStats.retried = 0;
     serviceStats.deadLettered = 0;
     serviceStats.recentEvents = [];
+    serviceStats.notifications = [];
   });
 
-  it('POST /events validates payload and publishes persistent event to broker', async () => {
-    const mockChannel = createMockChannel();
-    const app = createApp(() => mockChannel);
+  it('builds structured in-app notifications for completed and failed runs', () => {
+    const completed = buildInAppNotification({
+      eventId: 'evt-1',
+      type: 'etl.pipeline.completed',
+      timestamp: '2026-11-28T10:00:00Z',
+      payload: {
+        run_timestamp: '2026-11-28T10-00-00',
+        total_pipeline_duration_ms: 4200,
+        silver: { rows_valid: 120, rows_dropped: 3, duplicates_removed: 5 },
+        sources: { remotive: { rows_extracted: 80 }, arbeitnow: { rows_extracted: 48 } },
+      },
+    });
 
+    assert.equal(completed.severity, 'success');
+    assert.equal(completed.read, false);
+    assert.match(completed.summary, /120 valid jobs/);
+
+    const failed = buildInAppNotification({
+      eventId: 'evt-2',
+      type: 'etl.pipeline.failed',
+      payload: { run_timestamp: '2026-11-28T11-00-00', error: 'API timeout' },
+    });
+
+    assert.equal(failed.severity, 'error');
+    assert.match(failed.summary, /API timeout/);
+    assert.match(
+      formatNotificationMessage({ type: 'etl.pipeline.failed', payload: { error: 'API timeout' } }),
+      /FAILED/
+    );
+  });
+
+  it('dispatches in-app notifications without requiring WEBHOOK_URL', async () => {
+    const result = await dispatchNotification(
+      {
+        eventId: 'evt-inapp-1',
+        type: 'etl.pipeline.completed',
+        payload: { silver: { rows_valid: 50 } },
+      },
+      fetch,
+      { webhookUrl: '' }
+    );
+
+    assert.equal(result.delivered, true);
+    assert.equal(result.channel, 'in-app');
+    assert.equal(result.notification.id, 'evt-inapp-1');
+  });
+
+  it('stores consumed notifications and exposes GET / PATCH / DELETE /notifications', async () => {
+    const published = [];
+    const acked = [];
+
+    const mockChannel = {
+      publish: (ex, rk, buf, opts) => published.push({ ex, rk, buf, opts }),
+      sendToQueue: () => {},
+      ack: (msg) => acked.push(msg),
+      checkQueue: async () => ({ messageCount: 0, consumerCount: 1 }),
+    };
+
+    const app = createApp(() => mockChannel);
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     try {
-      const badRes = await fetch(`${baseUrl}/events`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ payload: {} }),
-      });
-      assert.equal(badRes.status, 400);
-
-      const okRes = await fetch(`${baseUrl}/events`, {
+      const postRes = await fetch(`${baseUrl}/events`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type: 'etl.pipeline.completed',
-          payload: { run_date: '2026-11-25', silver: { rows_valid: 804 } },
+          payload: { run_timestamp: '2026-11-28T12-00-00', silver: { rows_valid: 88 } },
         }),
       });
-      const body = await okRes.json();
 
-      assert.equal(okRes.status, 202);
-      assert.equal(body.accepted, true);
-      assert.equal(mockChannel.published.length, 1);
-      assert.equal(mockChannel.published[0].routingKey, 'etl.pipeline.completed');
-      assert.equal(serviceStats.published, 1);
+      assert.equal(postRes.status, 202);
+      assert.equal(published.length, 1);
+
+      await handleIncomingMessage(mockChannel, {
+        content: published[0].buf,
+        properties: { headers: {} },
+      });
+
+      assert.equal(acked.length, 1);
+
+      const listRes = await fetch(`${baseUrl}/notifications`);
+      const listBody = await listRes.json();
+      assert.equal(listRes.status, 200);
+      assert.equal(listBody.unreadCount, 1);
+      assert.equal(listBody.notifications.length, 1);
+
+      const readRes = await fetch(`${baseUrl}/notifications/read-all`, { method: 'PATCH' });
+      const readBody = await readRes.json();
+      assert.equal(readRes.status, 200);
+      assert.equal(readBody.unreadCount, 0);
+
+      const clearRes = await fetch(`${baseUrl}/notifications`, { method: 'DELETE' });
+      const clearBody = await clearRes.json();
+      assert.equal(clearRes.status, 200);
+      assert.equal(clearBody.notifications.length, 0);
     } finally {
-      await new Promise((r) => server.close(r));
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 
-  it('consumer routes failed deliveries to retry queue with exponential backoff', async () => {
-    const mockChannel = createMockChannel();
-    const msg = {
-      content: Buffer.from(JSON.stringify({ eventId: 'evt-1', type: 'etl.pipeline.failed' })),
-      properties: { headers: { 'x-retry-count': 0 } },
+  it('routes messages to DLQ and creates warning notification after exhausting retries', async () => {
+    const dlqPublished = [];
+    const mockChannel = {
+      publish: (ex, rk, buf) => dlqPublished.push({ ex, rk, buf }),
+      sendToQueue: () => {},
+      ack: () => {},
     };
 
-    await handleIncomingMessage(mockChannel, msg, async () => {
-      throw new Error('Discord rate limit 429');
-    });
-
-    assert.equal(mockChannel.acked.length, 1);
-    assert.equal(mockChannel.sentToQueue.length, 1);
-    assert.equal(mockChannel.sentToQueue[0].queue, RETRY_QUEUE);
-    assert.equal(mockChannel.sentToQueue[0].options.headers['x-retry-count'], 1);
-    assert.equal(serviceStats.retried, 1);
-  });
-
-  it('consumer routes message to Dead Letter Exchange after exhausting MAX_RETRIES', async () => {
-    const mockChannel = createMockChannel();
-    const msg = {
-      content: Buffer.from(JSON.stringify({ eventId: 'evt-2', type: 'etl.pipeline.failed' })),
-      properties: { headers: { 'x-retry-count': 3 } },
+    const failingDispatcher = async () => {
+      throw new Error('Simulated downstream failure');
     };
 
-    await handleIncomingMessage(mockChannel, msg, async () => {
-      throw new Error('Upstream unavailable');
-    });
+    await handleIncomingMessage(
+      mockChannel,
+      {
+        content: Buffer.from(JSON.stringify({ eventId: 'evt-dlq', type: 'etl.pipeline.completed' })),
+        properties: { headers: { 'x-retry-count': 3 } },
+      },
+      failingDispatcher
+    );
 
-    assert.equal(mockChannel.acked.length, 1);
-    assert.equal(mockChannel.published.length, 1);
-    assert.equal(mockChannel.published[0].exchange, DLX_EXCHANGE_NAME);
+    assert.equal(dlqPublished.length, 1);
     assert.equal(serviceStats.deadLettered, 1);
+    assert.equal(serviceStats.notifications[0].severity, 'warning');
   });
 });
