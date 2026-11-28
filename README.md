@@ -12,7 +12,7 @@
   <img alt="Container" src="https://badgen.net/badge/Orchestration/Docker%20Compose?color=2496ED" />
 </p>
 
-> **An end-to-end, containerized Data Engineering & Full Stack Analytics platform** that ingests live remote/EU job market listings and ECB foreign-exchange rates, processes them through a **Medallion Architecture (`Bronze → Silver → Gold`)** using **PySpark**, dispatches asynchronous execution alerts over **RabbitMQ** (with TTL exponential backoff and Dead Letter Queue isolation), and serves interactive analytics directly from **Parquet** partitions via an embedded **DuckDB** query engine and **React** dashboard.
+> **An end-to-end, containerized Data Engineering & Full Stack Analytics platform** that ingests live remote/EU job market listings and ECB foreign-exchange rates, processes them through a **Medallion Architecture (`Bronze → Silver → Gold`)** using **PySpark**, dispatches asynchronous execution alerts over **RabbitMQ** (with TTL exponential backoff, Dead Letter Queue isolation, and an in-app notification feed), and serves interactive analytics directly from **Parquet** partitions via an embedded **DuckDB** query engine and **React** dashboard with live schedule management.
 
 ---
 
@@ -26,6 +26,10 @@ flowchart TD
         Frankfurter["💱 Frankfurter ECB FX API"]
     end
 
+    subgraph Control ["Dynamic Runtime Schedule Control"]
+        SchedCfg["⏱️ metrics/schedule_config.json<br/>(Updated via Dashboard UI)"]
+    end
+
     subgraph ETL ["1. Batch Ingestion & PySpark Engine (etl/)"]
         Extractor["📥 Python Extractor<br/>(Retry/Backoff + Pruning)"]
         Bronze[("🥉 Bronze Layer<br/>data/bronze/*.jsonl")]
@@ -36,29 +40,31 @@ flowchart TD
         Metrics["📊 metrics/last_run.json"]
     end
 
-    subgraph EventBus ["2. Asynchronous Event Bus (notification-service/)"]
+    subgraph EventBus ["2. Asynchronous Event Bus & Notification Store (notification-service/)"]
         NotifierAPI["⚡ Express Producer (:4000)"]
         RMQ[["🐇 RabbitMQ Topic Exchange<br/>(Retry TTL + Fanout DLX/DLQ)"]]
         Worker["⚙️ AMQP Consumer Worker"]
-        Webhook["🔔 Discord / Slack Webhook<br/>(or Audit Ring Buffer)"]
+        NotifStore[("💾 metrics/notifications.json<br/>(In-App Feed + Optional Webhook)")]
     end
 
     subgraph Serving ["3. Embedded OLAP & UI (dashboard/)"]
         DuckDB["🦆 Embedded DuckDB (:memory:)"]
-        DashAPI["⚡ Express API & SPA Host (:3000)"]
+        DashAPI["⚡ Express BFF & SPA Host (:3000)"]
         Browser["🖥️ React + Tailwind Dashboard"]
     end
 
+    SchedCfg -.->|"Polled every 10s"| Extractor
     Remotive & Arbeitnow & Frankfurter --> Extractor
     Extractor --> Bronze --> Spark --> DQ
     DQ --> Silver --> Gold
     Extractor & DQ -.-> Metrics
     Metrics -.->|"POST /events"| NotifierAPI
-    NotifierAPI --> RMQ --> Worker --> Webhook
+    NotifierAPI --> RMQ --> Worker --> NotifStore
 
     Gold & Silver -->|"read_parquet(..., hive_partitioning=true)"| DuckDB
     Metrics --> DashAPI
-    NotifierAPI -.->|"GET /health & /events/history"| DashAPI
+    SchedCfg <-->|"GET / PUT /api/schedule"| DashAPI
+    NotifStore <-->|"GET / PATCH / DELETE /api/notifications"| DashAPI
     DuckDB --> DashAPI <--> Browser
 ```
 
@@ -70,9 +76,9 @@ This repository is organized as a multi-service Docker Compose stack. Each core 
 
 | Service | Directory | Tech Stack | Role & Dedicated Documentation |
 | :--- | :--- | :--- | :--- |
-| **ETL & Medallion Pipeline** | [`etl/`](./etl/README.md) | Python 3.11, PySpark 3.5, OpenJDK 17, Pytest | Extracts raw APIs to JSONL (`Bronze`), enforces `StructType` schemas, normalizes EUR salaries via broadcast FX joins, validates data quality gates, and writes Hive-partitioned `Silver` & `Gold` Parquet datasets. ➔ **[Read ETL README](./etl/README.md)** |
-| **Notification Microservice** | [`notification-service/`](./notification-service/README.md) | Node.js 22, Express, RabbitMQ (`amqplib`), `node:test` | Decouples ETL observability from external webhook latency using durable topic exchanges, TTL-backed exponential backoff queues, and a Dead Letter Queue (DLQ). ➔ **[Read Notification Service README](./notification-service/README.md)** |
-| **Analytics Dashboard & OLAP API** | [`dashboard/`](./dashboard/README.md) | Node.js 22, Express, `@duckdb/node-api`, React 19, Vite, Tailwind | Queries `Silver` and `Gold` Parquet partitions in place via embedded DuckDB SQL with predicate pushdown, while aggregating ETL and RabbitMQ observability telemetry. ➔ **[Read Dashboard README](./dashboard/README.md)** |
+| **ETL & Medallion Pipeline** | [`etl/`](./etl/README.md) | Python 3.11, PySpark 3.5, OpenJDK 17, Pytest | Extracts raw APIs to JSONL (`Bronze`), enforces `StructType` schemas, normalizes EUR salaries via broadcast FX joins, validates data quality gates, polls `schedule_config.json` dynamically, and writes Hive-partitioned `Silver` & `Gold` Parquet datasets. ➔ **[Read ETL README](./etl/README.md)** |
+| **Notification Microservice** | [`notification-service/`](./notification-service/README.md) | Node.js 22, Express, RabbitMQ (`amqplib`), `node:test` | Decouples ETL observability using durable RabbitMQ topic exchanges, TTL-backed exponential backoff queues, a Dead Letter Queue (DLQ), and persistent in-app notifications (`metrics/notifications.json`). ➔ **[Read Notification Service README](./notification-service/README.md)** |
+| **Analytics Dashboard & OLAP API** | [`dashboard/`](./dashboard/README.md) | Node.js 22, Express, `@duckdb/node-api`, React 19, Vite, Tailwind | Queries `Silver` and `Gold` Parquet partitions in place via embedded DuckDB SQL with predicate pushdown, while providing an in-app Notification Center tab and runtime ETL schedule controls. ➔ **[Read Dashboard README](./dashboard/README.md)** |
 | **Message Broker** | `rabbitmq` (Docker Image) | `rabbitmq:3.13-management-alpine` | Durable AMQP 0-9-1 broker backing event routing, retry TTL expiration, and DLQ quarantine (management UI exposed on `:15672`). |
 
 ---
@@ -85,21 +91,21 @@ etl-job-market-pipeline/
 │   ├── src/                    # extract/, schemas/, transform/ (Spark + DQ gates), observability/
 │   ├── tests/                  # Unit & Spark transformation tests
 │   ├── pipeline.py             # End-to-end orchestrator
-│   ├── entrypoint.sh           # 'once' and 'scheduled' container execution modes
+│   ├── entrypoint.sh           # Dynamic scheduler polling schedule_config.json (scheduled/paused/once)
 │   ├── Dockerfile
 │   └── README.md               # 📘 Detailed ETL architecture & testing docs
-├── notification-service/       # Event-driven RabbitMQ producer/consumer microservice
+├── notification-service/       # Event-driven RabbitMQ producer/consumer & in-app notification store
 │   ├── src/                    # broker.js, consumer.js, dispatcher.js, index.js
-│   ├── test/                   # Native node:test unit & integration tests
+│   ├── tests/                  # Native node:test unit & integration tests
 │   ├── Dockerfile
 │   └── README.md               # 📘 Detailed AMQP topology & resilience docs
 ├── dashboard/                  # Embedded DuckDB OLAP API + React/Tailwind SPA
-│   ├── server/                 # Express REST API, DuckDB Parquet reader & node:test suite
-│   ├── client/                 # React + Vite + Tailwind analytical interface
+│   ├── server/                 # Express BFF API, DuckDB Parquet reader & node:test suite
+│   ├── client/                 # React + Vite + Tailwind UI (Analytics + In-App Notifications)
 │   ├── Dockerfile              # Multi-stage frontend + backend production build
 │   └── README.md               # 📘 Detailed DuckDB query & API docs
 ├── data/                       # Shared Data Lake volume (bronze/, silver/, gold/) [gitignored]
-├── metrics/                    # Shared ETL execution telemetry (last_run.json) [gitignored]
+├── metrics/                    # Shared telemetry (last_run.json, notifications.json, schedule_config.json) [gitignored]
 ├── docker-compose.yml          # Full multi-container stack orchestration
 ├── .env.example                # Environment variable template
 └── README.md                   # You are here
@@ -120,7 +126,7 @@ cd etl-job-market-pipeline
 cp .env.example .env
 ```
 
-*(Optional)* Edit `.env` to configure `WEBHOOK_URL` (Discord or Slack incoming webhook), `RUN_MODE` (`once` or `scheduled`), or `SCHEDULE_INTERVAL_SECONDS`. If `WEBHOOK_URL` is left blank, `notification-service` automatically runs in **audit-log mode**, recording all processed events in memory and stdout.
+*(Optional)* Edit `.env` to customize `RUN_MODE` (`scheduled`, `paused`, or `once`), `SCHEDULE_INTERVAL_SECONDS` (default `21600` = 6h), or an optional `WEBHOOK_URL` (Discord or Slack incoming webhook). By default, all pipeline execution alerts are persisted to `metrics/notifications.json` and displayed directly in the Dashboard's **Notifications** tab with zero external dependencies.
 
 ### 2. Build & Launch the Stack
 
@@ -131,15 +137,15 @@ docker compose up -d --build
 This single command orchestrates:
 1. **`rabbitmq`:** Starts the AMQP broker and waits until `rabbitmq-diagnostics ping` passes its healthcheck.
 2. **`notification-service`:** Connects to RabbitMQ, asserts durable exchanges/queues (`job_market.events`, retry queue, DLQ), and binds port `4000`.
-3. **`etl`:** Runs an initial extraction and PySpark transformation pass, materializing `data/silver/jobs/` and `data/gold/` Parquet partitions, writing `metrics/last_run.json`, and publishing `etl.pipeline.completed` to the event bus.
-4. **`dashboard`:** Mounts `./data` and `./metrics` read-only (`:ro`), initializes embedded DuckDB, and serves the web UI and REST API on port `3000`.
+3. **`etl`:** Runs an initial extraction and PySpark transformation pass, materializing `data/silver/jobs/` and `data/gold/` Parquet partitions, writing `metrics/last_run.json`, publishing `etl.pipeline.completed` to the event bus, and entering its dynamic schedule loop (`schedule_config.json`).
+4. **`dashboard`:** Mounts `./data` (`:ro`) and `./metrics` (`:rw`), initializes embedded DuckDB, and serves the web UI and REST API on port `3000`.
 
 ### 3. Access the Interfaces
 
 | Interface | URL | Description |
 | :--- | :--- | :--- |
-| **Analytics Dashboard** | `http://localhost:3000` | Gold KPIs, top skills chart, Silver job explorer & live pipeline/event-bus health. |
-| **Notification API Health** | `http://localhost:4000/health` | Real-time RabbitMQ worker status and event delivery counters. |
+| **Analytics Dashboard** | `http://localhost:3000` | Gold KPIs, top skills chart, Silver job explorer, dynamic ETL schedule controls & in-app Notification Center. |
+| **Notification API Health** | `http://localhost:4000/health` | Real-time RabbitMQ worker status, unread notification count & event delivery counters. |
 | **RabbitMQ Management** | `http://localhost:15672` | Broker UI (`guest` / `guest`) to inspect queues, message rates, and DLQ depth. |
 
 ### 4. Re-Trigger an On-Demand ETL Run
@@ -154,13 +160,13 @@ docker compose run --rm -e RUN_MODE=once etl
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `RUN_MODE` | `once` | ETL execution mode: `once` (run and exit) or `scheduled` (continuous loop). |
-| `SCHEDULE_INTERVAL_SECONDS` | `3600` | Sleep interval between runs when `RUN_MODE=scheduled`. |
+| `RUN_MODE` | `scheduled` | Fallback ETL execution mode (`scheduled`, `paused`, or `once`) before Dashboard UI overrides. |
+| `SCHEDULE_INTERVAL_SECONDS` | `21600` | Default interval in seconds (`6h`) between scheduled runs when `RUN_MODE=scheduled`. |
 | `SPARK_DRIVER_MEMORY` | `1g` | JVM heap allocation for the local PySpark driver. |
-| `WEBHOOK_URL` | `""` *(empty)* | Discord or Slack webhook URL for pipeline alerts (`audit-log` fallback if empty). |
-| `NOTIFY_ON_SUCCESS` | `true` | Emit alerts on `etl.pipeline.completed` in addition to `etl.pipeline.failed`. |
+| `NOTIFY_ON_SUCCESS` | `true` | Emit in-app alerts on `etl.pipeline.completed` in addition to `etl.pipeline.failed`. |
 | `MAX_RETRIES` | `3` | Retry attempts before routing failed events to `job_market.notifications.dlq`. |
 | `RETRY_BASE_DELAY_MS` | `2000` | Base delay for TTL exponential backoff (`2s → 4s → 8s`). |
+| `WEBHOOK_URL` | `""` *(optional)* | Optional Discord or Slack webhook URL if external forwarding is desired alongside in-app alerts. |
 | `DASHBOARD_PORT` | `3000` | Host port mapped to the Analytics Dashboard container. |
 | `NOTIFIER_PORT` | `4000` | Host port mapped to the Notification Microservice container. |
 

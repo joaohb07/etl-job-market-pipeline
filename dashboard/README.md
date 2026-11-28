@@ -10,7 +10,7 @@
   <img alt="Tests" src="https://badgen.net/badge/Tests/node%3Atest%20Passing?color=green" />
 </p>
 
-> **An embedded OLAP analytics service and interactive React SPA** (`dashboard/`) that queries Hive-partitioned **Silver** and **Gold Parquet** datasets directly from the shared Data Lake volume using an in-memory **DuckDB** engine—requiring zero external database servers—while unifying ETL execution telemetry and RabbitMQ worker health into a single observability interface.
+> **An embedded OLAP analytics service and interactive React SPA** (`dashboard/`) that queries Hive-partitioned **Silver** and **Gold Parquet** datasets directly from the shared Data Lake volume using an in-memory **DuckDB** engine—requiring zero external database servers—while providing an **in-app pipeline notification center**, **dynamic ETL schedule controls**, and unified RabbitMQ/PySpark observability.
 
 ---
 
@@ -18,11 +18,12 @@
 
 Traditional data lake architectures often require spinning up heavy external warehousing infrastructure (such as PostgreSQL, ClickHouse, or Trino) just to serve analytical dashboards.
 
-The `dashboard` service eliminates that operational overhead by embedding **DuckDB (`@duckdb/node-api`)** directly inside a lightweight Node.js/Express API:
+The `dashboard` service eliminates that operational overhead by embedding **DuckDB (`@duckdb/node-api`)** directly inside a lightweight Node.js/Express BFF (*Backend for Frontend*):
 
 1. **Zero-ETL Warehouse Serving:** Queries `data/gold/` and `data/silver/jobs/` Parquet partitions in place via vectorized SQL with Hive partition pruning (`hive_partitioning = true`).
 2. **Interactive Data Lake Exploration:** Exposes sub-second parameterized filtering (`search`, `source`, `skill` array containment via `list_contains()`, and `remoteOnly` predicates) across deduplicated Silver job records.
-3. **Unified Pipeline & Event Bus Observability:** Combines batch telemetry from `metrics/last_run.json` with live HTTP health/history polling from the `notification-service` (`EVENT_BUS`), surfacing end-to-end operational health alongside business KPIs.
+3. **In-App Pipeline Notification Center:** Proxies `/api/notifications` to the `notification-service` (`:4000`), rendering a dedicated UI tab with unread badges, execution status feeds (`SUCCESS`, `FAILED`, `DLQ`), and read/clear controls—without requiring external Discord/Slack webhooks or exposing extra ports.
+4. **Dynamic ETL Schedule Management:** Persists user-configured execution intervals (`1h`, `3h`, `6h`, `12h`, `24h`) or pause states to `metrics/schedule_config.json`, which the ETL container polls dynamically at runtime.
 
 ---
 
@@ -30,12 +31,13 @@ The `dashboard` service eliminates that operational overhead by embedding **Duck
 
 ```mermaid
 flowchart TD
-    Browser["🌐 Browser Client<br/>(React + Tailwind SPA)"] -->|"HTTP /api/* & Static Assets"| Express["⚡ Express Server (:3000)<br/>(server/src/index.js)"]
+    Browser["🌐 Browser Client<br/>(React + Tailwind SPA)"] -->|"HTTP /api/* & Static Assets"| Express["⚡ Express BFF Server (:3000)<br/>(server/src/index.js)"]
 
-    subgraph Lake ["Shared Docker Volumes (:ro)"]
-        Gold[("🥇 Gold Parquet<br/>top_skills & source_summary")]
-        Silver[("🥈 Silver Parquet<br/>jobs/run_timestamp=*/source=*")]
-        Metrics["📊 ETL Telemetry<br/>metrics/last_run.json"]
+    subgraph Lake ["Shared Docker Volumes"]
+        Gold[("🥇 Gold Parquet (:ro)<br/>top_skills & source_summary")]
+        Silver[("🥈 Silver Parquet (:ro)<br/>jobs/run_timestamp=*/source=*")]
+        Metrics["📊 ETL Telemetry (:ro)<br/>metrics/last_run.json"]
+        SchedCfg["⏱️ Schedule Config (:rw)<br/>metrics/schedule_config.json"]
     end
 
     subgraph Runtime ["Dashboard Container"]
@@ -45,7 +47,8 @@ flowchart TD
 
     DuckDB -->|"read_parquet(..., hive_partitioning=true)"| Gold & Silver
     Express -->|"fs.readFileSync"| Metrics
-    Express -.->|"GET /health & /events/history<br/>(2s AbortController Timeout)"| Notifier["🐇 Notification Service (:4000)"]
+    Express <-->|"GET / PUT /api/schedule"| SchedCfg
+    Express <-.->|"GET /health, /events/history & /notifications<br/>(2s AbortController Timeout)"| Notifier["🐇 Notification Service (:4000)"]
 ```
 
 ---
@@ -58,8 +61,8 @@ flowchart TD
    User filters in `GET /api/jobs` (`search`, `source`, `skill`, `remote=true`) are compiled dynamically into positional prepared-statement parameters (`$1`, `$2`, ...) and pushed down into DuckDB's Parquet scanner, leveraging native `list_contains(skills, $n)` array filtering and clamped pagination (`limit <= 100`).
 3. **DuckDB Native Type Normalization (`normalizeDuckValue`):**
    Recursively converts DuckDB Node API wrapper structures—such as `BigInt` counts, `DuckDBListValue` skill arrays (`.items`), and `DuckDBDateValue` epoch day offsets (`.days`)—into clean, JSON-serializable JavaScript primitives.
-4. **Fault-Tolerant Observability Polling (`AbortController`):**
-   `GET /api/observability` polls `notification-service` (`/health` and `/events/history`) in parallel behind a strict `2000ms` `AbortController` timeout. If RabbitMQ or the notification worker is offline, the dashboard gracefully degrades (`eventBus.available = false`) without blocking analytics queries.
+4. **Same-Origin BFF Proxy for Notifications & Schedule Control:**
+   Instead of requiring the browser to reach `notification-service:4000` directly, Express proxies `/api/notifications` (`GET`, `PATCH /read-all`, `DELETE`) behind a `2000ms` `AbortController` timeout and atomically persists schedule changes (`PUT /api/schedule`) to `metrics/schedule_config.json`.
 5. **Single-Origin Production Serving & Relative API Paths:**
    In production, Express serves the pre-built Vite bundle (`client/dist`) alongside `/api/*` routes, while the React client (`App.jsx`) issues relative `fetch('api/...')` calls so the application works seamlessly behind reverse-proxy subpaths.
 
@@ -71,14 +74,14 @@ flowchart TD
 dashboard/
 ├── server/
 │   ├── src/
-│   │   ├── index.js          # Express REST API (/api/analytics/overview, /api/jobs, /api/observability) & SPA host
+│   │   ├── index.js          # Express REST API (/api/analytics/overview, /api/jobs, /api/notifications, /api/schedule, /api/observability)
 │   │   └── parquetReader.js  # Embedded DuckDB singleton, Hive partition resolver & parameterized Parquet queries
-│   ├── test/
-│   │   └── analytics.test.js # Integration tests against Silver/Gold Parquet datasets using node:test
+│   ├── tests/
+│   │   └── analytics.test.js # Integration tests against Silver/Gold Parquet datasets & schedule API using node:test
 │   └── package.json          # Backend dependencies (express, @duckdb/node-api)
 ├── client/
 │   ├── src/
-│   │   ├── App.jsx           # React dashboard UI (KPI cards, interactive skill bars, telemetry & Silver table)
+│   │   ├── App.jsx           # React SPA (Analytics view, In-App Notification Center tab, Schedule Config & Silver Explorer)
 │   │   ├── main.jsx          # React 19 StrictMode entrypoint
 │   │   └── index.css         # Tailwind CSS stylesheet
 │   ├── index.html            # SPA HTML shell
@@ -139,10 +142,17 @@ Queries and paginates curated job postings from `data/silver/jobs` for the activ
 | `limit` | `number` | `20` | Number of rows returned per page (clamped between `1` and `100`). |
 | `offset` | `number` | `0` | Zero-based pagination offset. |
 
-### `GET /api/observability` & `GET /api/health`
+### Pipeline Schedule & Notification Endpoints
 
-* **`GET /api/observability`:** Returns `{ etl, eventBus }`, combining the parsed `metrics/last_run.json` summary with live RabbitMQ connection and delivery stats (`processed`, `retried`, `deadLettered`) from `notification-service`.
-* **`GET /api/health`:** Liveness probe returning `200 OK` (`status: "healthy"`).
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| **`GET`** | `/api/schedule` | Reads the active pipeline schedule (`mode`: `"scheduled"` or `"paused"`, `intervalSeconds`) from `schedule_config.json`. |
+| **`PUT`** | `/api/schedule` | Validates (`3600`, `10800`, `21600`, `43200`, `86400`) and atomically persists updated schedule settings to `schedule_config.json`. |
+| **`GET`** | `/api/notifications` | Proxies `{ unreadCount, notifications }` from `notification-service` for the in-app Notification Center tab. |
+| **`PATCH`** | `/api/notifications/read-all` | Marks all pipeline notifications as read and resets the unread badge counter. |
+| **`DELETE`** | `/api/notifications` | Clears all stored pipeline notifications. |
+| **`GET`** | `/api/observability` | Returns `{ etl, eventBus, schedule }`, combining `metrics/last_run.json`, RabbitMQ worker health/counters, and current schedule settings. |
+| **`GET`** | `/api/health` | Liveness probe returning `200 OK` (`status: "healthy"`). |
 
 ---
 
@@ -153,7 +163,8 @@ Queries and paginates curated job postings from `data/silver/jobs` for the activ
 | `PORT` | `3000` | HTTP port bound by the Express server. |
 | `DATA_DIR` | `/app/data` | Path to the mounted Data Lake volume containing `silver/` and `gold/` Parquet directories. |
 | `METRICS_PATH` | `/app/metrics/last_run.json` | Filesystem path to the ETL telemetry JSON file. |
-| `NOTIFIER_URL` | `http://notification-service:4000` | Internal base URL used to poll RabbitMQ worker health and event history. |
+| `SCHEDULE_CONFIG_PATH` | `/app/metrics/schedule_config.json` | Shared JSON path where dynamic ETL schedule preferences are persisted. |
+| `NOTIFIER_URL` | `http://notification-service:4000` | Internal base URL used to proxy notifications and poll RabbitMQ worker health. |
 
 ---
 
@@ -161,7 +172,7 @@ Queries and paginates curated job postings from `data/silver/jobs` for the activ
 
 ### Running Backend Integration Tests (`node:test`)
 
-The API test suite (`dashboard/server/test/analytics.test.js`) uses Node's built-in **`node:test`** runner to validate DuckDB Parquet reads against `data/gold/` and `data/silver/jobs/` as well as `metrics/last_run.json` ingestion:
+The API test suite (`dashboard/server/tests/analytics.test.js`) uses Node's built-in **`node:test`** runner to validate DuckDB Parquet reads against `data/gold/` and `data/silver/jobs/`, `metrics/last_run.json` ingestion, and `GET`/`PUT /api/schedule`:
 
 ```bash
 # Ensure at least one ETL run has populated data/ and metrics/
