@@ -57,7 +57,7 @@ jobs:
         run: npm test
 
   dashboard-tests:
-    name: Dashboard API Tests & Vite Build
+    name: Dashboard API & UI Tests + Vite Build
     runs-on: ubuntu-latest
 
     steps:
@@ -80,6 +80,10 @@ jobs:
 
       - name: Run DuckDB & API integration tests (node:test)
         working-directory: ./dashboard
+        run: npm test
+
+      - name: Run Frontend UI tests (React Testing Library)
+        working-directory: ./dashboard/client
         run: npm test
 
       - name: Verify production frontend build (Vite)
