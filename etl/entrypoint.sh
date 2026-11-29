@@ -5,6 +5,10 @@ CONFIG_FILE="${SCHEDULE_CONFIG_PATH:-/app/metrics/schedule_config.json}"
 DEFAULT_MODE="${RUN_MODE:-scheduled}"
 DEFAULT_INTERVAL="${SCHEDULE_INTERVAL_SECONDS:-21600}"
 
+mkdir -p "$(dirname "$CONFIG_FILE")"
+chmod 777 "$(dirname "$CONFIG_FILE")" 2>/dev/null || true
+chmod 666 "$(dirname "$CONFIG_FILE")"/*.json 2>/dev/null || true
+
 trap 'echo "[entrypoint] Shutdown signal received. Exiting..."; exit 0' SIGTERM SIGINT
 
 read_schedule_config() {

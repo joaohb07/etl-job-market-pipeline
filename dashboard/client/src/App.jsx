@@ -190,9 +190,14 @@ export default function App() {
         setScheduleInterval(saved.intervalSeconds);
         setScheduleFeedback('Schedule saved');
         setTimeout(() => setScheduleFeedback(''), 3000);
+      } else {
+        setScheduleFeedback('Failed to save');
+        await fetchOverviewAndObs();
       }
     } catch (err) {
       console.error('Failed to save schedule:', err);
+      setScheduleFeedback('Network error');
+      await fetchOverviewAndObs();
     } finally {
       setScheduleSaving(false);
     }
